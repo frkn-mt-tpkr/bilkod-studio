@@ -1,0 +1,36 @@
+# Dependencies
+node_modules/
+frontend/node_modules/
+.venv/
+backend/.venv/
+__pycache__/
+*.py[cod]
+
+# Build outputs
+frontend/dist/
+dist/
+build/
+
+# AI model weights: small models (Real-ESRGAN 4.6 MB, YuNet 0.2 MB) ARE committed so the app works after clone.
+# GFPGAN is NOT redistributed: the app downloads the official TencentARC .pth and converts it locally.
+backend/models/gfpgan*.onnx
+backend/models/*.pth
+backend/.gfpgan-convert/
+backend/models/.*.tmp
+
+# AI assistant working notes (local only)
+HANDOFF.md
+PLAN.md
+CLAUDE.md
+AGENTS.md
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+*.log
+.env
+# Local mini-AI learning history (per user)
+backend/data/
+
+# AI assistant config (local only)
+.agents/
