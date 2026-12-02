@@ -86,9 +86,27 @@ class JobRegistry:
                 entry["tile_total"] = int(tile_total)
             entry["updated"] = time.time()
 
+    def cancel_abandoned(self, waiting_job_id: str, silent_seconds: float) -> int:
+        """
+        Cancel running jobs whose page stopped asking for progress (tab reloaded or closed). Only called while
+        another job is waiting for the engine, so a lone long job is never touched.
+        """
+        now = time.time()
+        with self._lock:
+            stale = [
+                jid
+                for jid, e in self._jobs.items()
+                if jid != waiting_job_id and e["status"] == "running" and e.get("seen") and now - e["seen"] > silent_seconds
+            ]
+        for jid in stale:
+            self.cancel(jid)
+        return len(stale)
+
     def get(self, job_id: str) -> dict:
         with self._lock:
             entry = self._jobs.get(job_id) if job_id else None
+            if entry is not None:
+                entry["seen"] = time.time()  # the page that owns this job is still there
             if entry is None:
                 if job_id and job_id in self._cancelled:
                     return {

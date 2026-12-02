@@ -17,7 +17,8 @@ import urllib.request
 
 DIST_DIR = pathlib.Path(__file__).resolve().parent.parent / "frontend" / "dist"
 BACKEND_ORIGIN = "http://127.0.0.1:8000"
-PROXY_TIMEOUT_SEC = 600
+# No practical limit: a big photo on a slow PC may take an hour (cutting it off restarted it forever)
+PROXY_TIMEOUT_SEC = 6 * 60 * 60
 STREAM_CHUNK_BYTES = 65536
 _CLIENT_DISCONNECT_ERRORS = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
 
