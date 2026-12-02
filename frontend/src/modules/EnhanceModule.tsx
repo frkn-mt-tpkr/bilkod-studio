@@ -268,18 +268,18 @@ export const EnhanceModule: React.FC<EnhanceModuleProps> = ({
   const [defaults, setDefaults] = useState<EnhanceSettings>(DEFAULT_SETTINGS);
   const defaultsRef = useRef<EnhanceSettings>(defaults);
   defaultsRef.current = defaults;
-  const [applyToAll, setApplyToAll] = useState<boolean>(false);
   const settings = activeItem?.settings ?? defaults;
   const { scale, mode, naturalness, sharpen, denoise, faceProtect } = settings;
 
-  // Change settings of the selected photo, or of every photo when "Tüm fotoğraflara uygula" is on
+  // Manual changes affect the selected photo only (with an empty queue they set the default for new photos)
   const updateSettings = (patch: Partial<EnhanceSettings>) => {
-    if (applyToAll || !activeItem) setDefaults((d) => ({ ...d, ...patch }));
     const targetId = activeItem?.id;
+    if (!targetId) {
+      setDefaults((d) => ({ ...d, ...patch }));
+      return;
+    }
     setItems((prev) =>
-      prev.map((it) =>
-        applyToAll || it.id === targetId ? { ...it, settings: { ...it.settings, ...patch } } : it
-      )
+      prev.map((it) => (it.id === targetId ? { ...it, settings: { ...it.settings, ...patch } } : it))
     );
   };
   const setScale = (v: 1 | 2 | 4) => updateSettings({ scale: v });
@@ -288,16 +288,7 @@ export const EnhanceModule: React.FC<EnhanceModuleProps> = ({
   const setDenoise = (v: number) => updateSettings({ denoise: v });
   const setFaceProtect = (v: boolean) => updateSettings({ faceProtect: v });
 
-  // Turning the toggle on copies the selected photo's settings to all photos right away
-  const toggleApplyToAll = () => {
-    const next = !applyToAll;
-    setApplyToAll(next);
-    if (next && activeItem) {
-      const copy = activeItem.settings;
-      setDefaults(copy);
-      setItems((prev) => prev.map((it) => ({ ...it, settings: { ...copy } })));
-    }
-  };
+
   const [outputFormat, setOutputFormat] = useState<ExportFormat>('png');
   const [jpegQuality, setJpegQuality] = useState<number>(92);
 
@@ -400,8 +391,8 @@ export const EnhanceModule: React.FC<EnhanceModuleProps> = ({
 
   const handleAutoTune = async () => {
     if (!activeItem || autoBusy) return;
-    // With "apply to all" on, each photo is analysed separately and gets ITS OWN suggestion
-    const targets = applyToAll ? itemsRef.current.slice() : [activeItem];
+    // Every photo in the queue is analysed separately and gets ITS OWN settings
+    const targets = itemsRef.current.slice();
     const note = (id: string, text: string) => setAutoSummaries((m) => ({ ...m, [id]: text }));
     setAutoBusy(true);
     try {
@@ -1425,25 +1416,6 @@ export const EnhanceModule: React.FC<EnhanceModuleProps> = ({
           </div>
         </section>
 
-        {items.length > 1 && (
-          <label className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-zinc-950/80 border border-zinc-800 cursor-pointer">
-            <div>
-              <div className="text-xs font-medium text-zinc-200">Ayarları tüm fotoğraflara uygula</div>
-              <div className="text-[10px] text-zinc-400">
-                {applyToAll
-                  ? 'Açık: yaptığın değişiklik bütün fotoğraflara gider.'
-                  : 'Kapalı: ayarlar yalnızca seçili fotoğrafa aittir.'}
-              </div>
-            </div>
-            <input
-              type="checkbox"
-              checked={applyToAll}
-              onChange={toggleApplyToAll}
-              className="w-4 h-4 accent-indigo-500 shrink-0"
-            />
-          </label>
-        )}
-
         {/* Mini-AI: automatic settings from photo analysis (learns from the user's final choices) */}
         <section className="space-y-1.5 pt-2 border-t border-zinc-800/80">
           <button
@@ -1453,7 +1425,11 @@ export const EnhanceModule: React.FC<EnhanceModuleProps> = ({
             className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-xl bg-gradient-to-r from-fuchsia-600/80 to-indigo-600/80 hover:from-fuchsia-500 hover:to-indigo-500 disabled:opacity-40 text-white text-xs font-semibold"
           >
             <Sparkles className="w-4 h-4" />
-            {autoBusy ? 'Analiz ediliyor…' : 'Otomatik Ayar (AI analiz)'}
+            {autoBusy
+              ? 'Analiz ediliyor…'
+              : items.length > 1
+                ? `Otomatik Ayar (${items.length} fotoğraf ayrı ayrı)`
+                : 'Otomatik Ayar (AI analiz)'}
           </button>
           {autoSummary && <div className="text-[10px] text-zinc-400 leading-snug">{autoSummary}</div>}
         </section>
