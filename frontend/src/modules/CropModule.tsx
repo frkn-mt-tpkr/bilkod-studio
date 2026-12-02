@@ -65,7 +65,15 @@ interface CropItemState {
   contrast: number;   // -100 .. 100
   saturation: number; // -100 .. 100
   smartBadge?: string;
+  /** Each photo keeps its OWN output format (changing one photo no longer resizes all of them). */
+  presetId: string;
+  customW: number;
+  customH: number;
 }
+
+const DEFAULT_PRESET_ID = '4:5';
+const DEFAULT_CUSTOM_W = 1080;
+const DEFAULT_CUSTOM_H = 1350;
 
 type CropViewMode = 'single' | 'grid';
 
@@ -323,7 +331,7 @@ const BatchCropCard: React.FC<BatchCropCardProps> = ({
       className={`relative rounded-xl overflow-hidden border-2 bg-zinc-950 transition cursor-pointer ${
         isActive ? 'border-indigo-500 ring-2 ring-indigo-500/30' : 'border-zinc-800 hover:border-zinc-700'
       }`}
-      style={{ width: '100%', maxWidth: 360, margin: '0 auto' }}
+      style={{ width: '100%', maxWidth: 360, margin: '0 auto', alignSelf: 'start' }}
     >
       <div
         className="relative w-full touch-none cursor-grab active:cursor-grabbing"
@@ -401,16 +409,17 @@ export const CropModule: React.FC<CropModuleProps> = ({
 }) => {
   const [items, setItems] = useState<CropItemState[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
-  const [presetId, setPresetId] = useState<string>('4:5');
-  const [customWidth, setCustomWidth] = useState<number>(1080);
-  const [customHeight, setCustomHeight] = useState<number>(1350);
+  // Defaults for NEWLY added photos (and the selection shown when no photo is loaded)
+  const [defaultPresetId, setDefaultPresetId] = useState<string>(DEFAULT_PRESET_ID);
+  const [defaultCustomW, setDefaultCustomW] = useState<number>(DEFAULT_CUSTOM_W);
+  const [defaultCustomH, setDefaultCustomH] = useState<number>(DEFAULT_CUSTOM_H);
   const [showGrid, setShowGrid] = useState<boolean>(true);
   const [exportFormat, setExportFormat] = useState<ExportFormat>('jpeg');
   const [jpegQuality, setJpegQuality] = useState<number>(92);
   const [isDraggingOver, setIsDraggingOver] = useState<boolean>(false);
   const [busyMessage, setBusyMessage] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<CropViewMode>('single');
-  const [applyToAll, setApplyToAll] = useState<boolean>(true);
+  const [applyToAll, setApplyToAll] = useState<boolean>(false);
 
   const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -456,23 +465,30 @@ export const CropModule: React.FC<CropModuleProps> = ({
         return clampCanvasDimensions(w, h);
       }
       if (pid === 'custom') {
-        return clampCanvasDimensions(customWidth || 1080, customHeight || 1080);
+        const cw = item ? item.customW : defaultCustomW;
+        const ch = item ? item.customH : defaultCustomH;
+        return clampCanvasDimensions(cw || 1080, ch || 1080);
       }
       const found = CROP_PRESETS.find((p) => p.id === pid) ?? CROP_PRESETS[0];
       return clampCanvasDimensions(found.width, found.height);
     },
-    [customWidth, customHeight]
+    [defaultCustomW, defaultCustomH]
   );
 
   const getDimensionsForItem = useCallback(
-    (item: CropItemState | null) => computeDimsForPreset(item, presetId),
-    [computeDimsForPreset, presetId]
+    (item: CropItemState | null) => computeDimsForPreset(item, item ? item.presetId : defaultPresetId),
+    [computeDimsForPreset, defaultPresetId]
   );
 
   const targetDimensions = useMemo(
     () => getDimensionsForItem(activeItem),
     [getDimensionsForItem, activeItem]
   );
+
+  // What the sidebar shows: the ACTIVE photo's own format
+  const presetId = activeItem ? activeItem.presetId : defaultPresetId;
+  const customWidth = activeItem ? activeItem.customW : defaultCustomW;
+  const customHeight = activeItem ? activeItem.customH : defaultCustomH;
 
   const computeSmartFraming = useCallback(
     async (
@@ -614,10 +630,11 @@ export const CropModule: React.FC<CropModuleProps> = ({
         for (const f of imageFiles) {
           try {
             const asset = await loadImageAsset(f);
-            const itemTargetW = presetId === 'original' ? asset.width : targetDimensions.width;
-            const itemTargetH = presetId === 'original' ? asset.height : targetDimensions.height;
+            const newDims = computeDimsForPreset(null, defaultPresetId);
+            const itemTargetW = defaultPresetId === 'original' ? asset.width : newDims.width;
+            const itemTargetH = defaultPresetId === 'original' ? asset.height : newDims.height;
             const smart =
-              presetId === 'original'
+              defaultPresetId === 'original'
                 ? {
                     zoom: 1,
                     panX: 0,
@@ -635,6 +652,9 @@ export const CropModule: React.FC<CropModuleProps> = ({
               brightness: 0,
               contrast: 0,
               saturation: 0,
+              presetId: defaultPresetId,
+              customW: defaultCustomW,
+              customH: defaultCustomH,
               smartBadge:
                 asset.wasHeic && !smart.smartBadge.startsWith('HEIC')
                   ? `HEIC • ${smart.smartBadge}`
@@ -653,7 +673,7 @@ export const CropModule: React.FC<CropModuleProps> = ({
         setBusyMessage(null);
       }
     },
-    [computeSmartFraming, presetId, targetDimensions.width, targetDimensions.height]
+    [computeSmartFraming, computeDimsForPreset, defaultPresetId, defaultCustomW, defaultCustomH]
   );
 
   // Handle incoming transferred asset(s) from another module
@@ -664,26 +684,31 @@ export const CropModule: React.FC<CropModuleProps> = ({
     void addFiles(filesToLoad);
   }, [incomingAsset, onConsumeIncoming, addFiles]);
 
-  // Re-clamp pans whenever target dimensions change
+  // Re-clamp pans whenever a photo's own target dimensions change
+  const itemsDimsKey = items.map((it) => `${it.presetId}:${it.customW}x${it.customH}`).join('|');
   useEffect(() => {
-    setItems((prev) =>
-      prev.map((it) => {
+    setItems((prev) => {
+      let changed = false;
+      const next = prev.map((it) => {
+        const dims = getDimensionsForItem(it);
         const clamped = clampPan(
           it.panX,
           it.panY,
           it.asset.width,
           it.asset.height,
-          targetDimensions.width,
-          targetDimensions.height,
+          dims.width,
+          dims.height,
           it.rotation90,
           it.fineAngle,
           it.zoom
         );
         if (clamped.panX === it.panX && clamped.panY === it.panY) return it;
+        changed = true;
         return { ...it, panX: clamped.panX, panY: clamped.panY };
-      })
-    );
-  }, [targetDimensions.width, targetDimensions.height]);
+      });
+      return changed ? next : prev;
+    });
+  }, [itemsDimsKey, getDimensionsForItem]);
 
   // Draw active preview canvas
   useEffect(() => {
@@ -721,13 +746,14 @@ export const CropModule: React.FC<CropModuleProps> = ({
         prev.map((it) => {
           if (it.asset.id !== id) return it;
           const updated = updater(it);
+          const dims = getDimensionsForItem(updated);
           const clamped = clampPan(
             updated.panX,
             updated.panY,
             updated.asset.width,
             updated.asset.height,
-            targetDimensions.width,
-            targetDimensions.height,
+            dims.width,
+            dims.height,
             updated.rotation90,
             updated.fineAngle,
             updated.zoom
@@ -736,7 +762,7 @@ export const CropModule: React.FC<CropModuleProps> = ({
         })
       );
     },
-    [targetDimensions.width, targetDimensions.height]
+    [getDimensionsForItem]
   );
 
   const updateActiveItem = (updater: (prev: CropItemState) => CropItemState) => {
@@ -752,13 +778,14 @@ export const CropModule: React.FC<CropModuleProps> = ({
         setItems((prev) =>
           prev.map((it) => {
             const updated = updater(it);
+            const dims = getDimensionsForItem(updated);
             const clamped = clampPan(
               updated.panX,
               updated.panY,
               updated.asset.width,
               updated.asset.height,
-              targetDimensions.width,
-              targetDimensions.height,
+              dims.width,
+              dims.height,
               updated.rotation90,
               updated.fineAngle,
               updated.zoom
@@ -770,28 +797,31 @@ export const CropModule: React.FC<CropModuleProps> = ({
         updateActiveItem(updater);
       }
     },
-    [activeItem, applyToAll, items.length, targetDimensions.width, targetDimensions.height]
+    [activeItem, applyToAll, items.length, getDimensionsForItem]
   );
 
   const handleCopyActiveToAll = () => {
     if (!activeItem || items.length <= 1) return;
     const { zoom, fineAngle, rotation90, panX, panY, brightness, contrast, saturation } = activeItem;
+    const format = { presetId: activeItem.presetId, customW: activeItem.customW, customH: activeItem.customH };
     setItems((prev) =>
       prev.map((it) => {
         if (it.asset.id === activeItem.asset.id) return it;
+        const itDims = getDimensionsForItem({ ...it, ...format });
         const clamped = clampPan(
           panX,
           panY,
           it.asset.width,
           it.asset.height,
-          targetDimensions.width,
-          targetDimensions.height,
+          itDims.width,
+          itDims.height,
           rotation90,
           fineAngle,
           zoom
         );
         return {
           ...it,
+          ...format,
           zoom,
           fineAngle,
           rotation90,
@@ -806,47 +836,100 @@ export const CropModule: React.FC<CropModuleProps> = ({
     );
   };
 
-  const handlePresetChange = useCallback(
-    async (newPresetId: string) => {
-      setPresetId(newPresetId);
-      if (items.length <= 1) return;
-      setBusyMessage(`Tüm fotoğraflar yeni formata uyarlanıyor (0/${items.length})...`);
+  // Format change: only the ACTIVE photo, or every photo when "Tüm Fotoğraflara Uygula" is on.
+  const reframeItems = useCallback(
+    async (
+      targetIds: Set<string>,
+      patch: (it: CropItemState) => Partial<CropItemState>,
+      label: string
+    ) => {
+      const targets = items.filter((it) => targetIds.has(it.asset.id));
+      if (targets.length === 0) return;
+      setBusyMessage(`${label} (0/${targets.length})...`);
       try {
-        const updated: CropItemState[] = [];
-        for (let i = 0; i < items.length; i++) {
-          setBusyMessage(`Tüm fotoğraflar yeni formata uyarlanıyor (${i + 1}/${items.length})...`);
-          const it = items[i];
-          const dims = computeDimsForPreset(it, newPresetId);
-          if (newPresetId === 'original') {
-            updated.push({
-              ...it,
+        const updatedById = new Map<string, CropItemState>();
+        for (let i = 0; i < targets.length; i++) {
+          setBusyMessage(`${label} (${i + 1}/${targets.length})...`);
+          const base = { ...targets[i], ...patch(targets[i]) } as CropItemState;
+          if (base.presetId === 'original') {
+            updatedById.set(base.asset.id, {
+              ...base,
               rotation90: 0,
               fineAngle: 0,
               zoom: 1,
               panX: 0,
               panY: 0,
-              smartBadge: it.asset.wasHeic ? 'HEIC → Orijinal Boyut' : 'Orijinal Boyut',
+              smartBadge: base.asset.wasHeic ? 'HEIC → Orijinal Boyut' : 'Orijinal Boyut',
             });
             continue;
           }
-          const smart = await computeSmartFraming(it.asset, dims.width, dims.height);
-          updated.push({
-            ...it,
+          const dims = computeDimsForPreset(base, base.presetId);
+          const smart = await computeSmartFraming(base.asset, dims.width, dims.height);
+          updatedById.set(base.asset.id, {
+            ...base,
             rotation90: 0,
             fineAngle: 0,
             zoom: smart.zoom,
             panX: smart.panX,
             panY: smart.panY,
-            smartBadge: it.asset.wasHeic ? `HEIC • ${smart.smartBadge}` : smart.smartBadge,
+            smartBadge: base.asset.wasHeic ? `HEIC • ${smart.smartBadge}` : smart.smartBadge,
           });
         }
-        setItems(updated);
+        setItems((prev) => prev.map((it) => updatedById.get(it.asset.id) ?? it));
       } finally {
         setBusyMessage(null);
       }
     },
     [items, computeDimsForPreset, computeSmartFraming]
   );
+
+  const formatTargetIds = useCallback((): Set<string> => {
+    if (applyToAll) return new Set(items.map((it) => it.asset.id));
+    return new Set(activeItem ? [activeItem.asset.id] : []);
+  }, [applyToAll, items, activeItem]);
+
+  const handlePresetChange = useCallback(
+    async (newPresetId: string) => {
+      setDefaultPresetId(newPresetId);
+      await reframeItems(
+        formatTargetIds(),
+        () => ({ presetId: newPresetId }),
+        applyToAll ? 'Tüm fotoğraflar yeni formata uyarlanıyor' : 'Fotoğraf yeni formata uyarlanıyor'
+      );
+    },
+    [reframeItems, formatTargetIds, applyToAll]
+  );
+
+  const handleCustomSizeChange = (axis: 'w' | 'h', value: number) => {
+    const v = Math.max(16, value || 1080);
+    if (axis === 'w') setDefaultCustomW(v);
+    else setDefaultCustomH(v);
+    const ids = formatTargetIds();
+    setItems((prev) =>
+      prev.map((it) =>
+        ids.has(it.asset.id) ? { ...it, ...(axis === 'w' ? { customW: v } : { customH: v }) } : it
+      )
+    );
+  };
+
+  // "Sıfırla": back to the default 4:5 format, no rotation, no colour changes, fresh smart framing.
+  const handleResetAll = async () => {
+    setDefaultPresetId(DEFAULT_PRESET_ID);
+    setDefaultCustomW(DEFAULT_CUSTOM_W);
+    setDefaultCustomH(DEFAULT_CUSTOM_H);
+    await reframeItems(
+      formatTargetIds(),
+      () => ({
+        presetId: DEFAULT_PRESET_ID,
+        customW: DEFAULT_CUSTOM_W,
+        customH: DEFAULT_CUSTOM_H,
+        brightness: 0,
+        contrast: 0,
+        saturation: 0,
+      }),
+      applyToAll ? 'Tüm fotoğraflar sıfırlanıyor' : 'Fotoğraf sıfırlanıyor'
+    );
+  };
 
   // Keyboard ergonomics: arrow keys nudge pan, R rotates, Shift = larger step
   useEffect(() => {
@@ -916,11 +999,8 @@ export const CropModule: React.FC<CropModuleProps> = ({
       for (let i = 0; i < items.length; i++) {
         setBusyMessage(`Tüm fotoğraflara akıllı kadraj uygulanıyor (${i + 1}/${items.length})...`);
         const it = items[i];
-        const smart = await computeSmartFraming(
-          it.asset,
-          targetDimensions.width,
-          targetDimensions.height
-        );
+        const itDims = getDimensionsForItem(it);
+        const smart = await computeSmartFraming(it.asset, itDims.width, itDims.height);
         updatedList.push({
           ...it,
           rotation90: 0,
@@ -1066,8 +1146,10 @@ export const CropModule: React.FC<CropModuleProps> = ({
 
       setBusyMessage('ZIP sıkıştırılıyor...');
       const zipBlob = await zip.generateAsync({ type: 'blob' });
-      const zipTag =
-        presetId === 'original'
+      const mixed = new Set(items.map((it) => `${getDimensionsForItem(it).width}x${getDimensionsForItem(it).height}`)).size > 1;
+      const zipTag = mixed
+        ? 'karisik-boyut'
+        : presetId === 'original'
           ? 'orijinal-boyut'
           : `${targetDimensions.width}x${targetDimensions.height}`;
       triggerBlobDownload(zipBlob, `bilkod-studio-${zipTag}-paket.zip`);
@@ -1246,8 +1328,8 @@ export const CropModule: React.FC<CropModuleProps> = ({
                   key={it.asset.id}
                   item={it}
                   index={idx}
-                  targetWidth={targetDimensions.width}
-                  targetHeight={targetDimensions.height}
+                  targetWidth={getDimensionsForItem(it).width}
+                  targetHeight={getDimensionsForItem(it).height}
                   isActive={activeItem?.asset.id === it.asset.id}
                   onSelect={() => setActiveId(it.asset.id)}
                   onEnlarge={() => {
@@ -1400,9 +1482,29 @@ export const CropModule: React.FC<CropModuleProps> = ({
       <aside className="w-full lg:w-[340px] xl:w-96 max-h-[46vh] lg:max-h-none shrink-0 border-t lg:border-t-0 lg:border-l border-zinc-800/90 bg-zinc-900/95 overflow-y-auto p-4 space-y-5">
         {/* 1. Target Aspect Ratio / Custom Size */}
         <section className="space-y-2.5">
-          <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
-            1. Format & Hedef Çözünürlük
-          </h3>
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+              1. Format & Hedef Çözünürlük
+            </h3>
+            <button
+              type="button"
+              disabled={!activeItem || Boolean(busyMessage)}
+              onClick={() => void handleResetAll()}
+              title={
+                applyToAll
+                  ? 'Tüm fotoğrafları 4:5 formata, döndürmesiz ve renk ayarsız hâle sıfırla'
+                  : 'Seçili fotoğrafı 4:5 formata, döndürmesiz ve renk ayarsız hâle sıfırla'
+              }
+              className="px-2 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 border border-zinc-700 text-[11px] font-medium text-zinc-200 transition"
+            >
+              Sıfırla
+            </button>
+          </div>
+          <p className="text-[10px] text-zinc-500 leading-snug">
+            {applyToAll
+              ? 'Format tüm fotoğraflara uygulanır ("Tüm Fotoğraflara Uygula" açık).'
+              : 'Format yalnızca seçili fotoğrafa uygulanır; her fotoğraf kendi boyutunu korur.'}
+          </p>
           <div className="grid grid-cols-2 gap-2">
             {CROP_PRESETS.map((preset) => {
               const active = presetId === preset.id;
@@ -1435,7 +1537,7 @@ export const CropModule: React.FC<CropModuleProps> = ({
                   min={64}
                   max={8192}
                   value={customWidth}
-                  onChange={(e) => setCustomWidth(Math.max(16, Number(e.target.value) || 1080))}
+                  onChange={(e) => handleCustomSizeChange('w', Number(e.target.value))}
                   className="w-full rounded-lg bg-zinc-950 border border-zinc-800 px-2.5 py-1.5 text-xs text-zinc-100 focus:outline-none focus:border-indigo-500"
                 />
               </div>
@@ -1448,7 +1550,7 @@ export const CropModule: React.FC<CropModuleProps> = ({
                   min={64}
                   max={8192}
                   value={customHeight}
-                  onChange={(e) => setCustomHeight(Math.max(16, Number(e.target.value) || 1080))}
+                  onChange={(e) => handleCustomSizeChange('h', Number(e.target.value))}
                   className="w-full rounded-lg bg-zinc-950 border border-zinc-800 px-2.5 py-1.5 text-xs text-zinc-100 focus:outline-none focus:border-indigo-500"
                 />
               </div>
