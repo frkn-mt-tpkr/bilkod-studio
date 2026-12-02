@@ -120,8 +120,28 @@ interface AutoAnalysis {
 
 type EnhanceQueueStatus = 'pending' | 'processing' | 'ready' | 'error';
 
+/** Enhance settings are stored PER PHOTO, so editing one photo never changes the others. */
+interface EnhanceSettings {
+  scale: 1 | 2 | 4;
+  mode: EnhanceMode;
+  naturalness: number;
+  sharpen: number;
+  denoise: number;
+  faceProtect: boolean;
+}
+
+const DEFAULT_SETTINGS: EnhanceSettings = {
+  scale: 2,
+  mode: 'natural',
+  naturalness: 52,
+  sharpen: 45,
+  denoise: 25,
+  faceProtect: true,
+};
+
 interface EnhanceQueueItem {
   id: string;
+  settings: EnhanceSettings;
   asset: LoadedImageAsset;
   status: EnhanceQueueStatus;
   result: EnhancedResultState | null;
@@ -244,12 +264,40 @@ export const EnhanceModule: React.FC<EnhanceModuleProps> = ({
   const isActiveProcessing = activeItem?.status === 'processing';
   const isBatchProcessing = batchInfo !== null;
 
-  const [scale, setScale] = useState<1 | 2 | 4>(2);
-  const [mode, setMode] = useState<EnhanceMode>('natural');
-  const [naturalness, setNaturalness] = useState<number>(52);
-  const [sharpen, setSharpen] = useState<number>(45);
-  const [denoise, setDenoise] = useState<number>(25);
-  const [faceProtect, setFaceProtect] = useState<boolean>(true);
+  // `defaults` is used for newly added photos (and shown when the queue is empty)
+  const [defaults, setDefaults] = useState<EnhanceSettings>(DEFAULT_SETTINGS);
+  const defaultsRef = useRef<EnhanceSettings>(defaults);
+  defaultsRef.current = defaults;
+  const [applyToAll, setApplyToAll] = useState<boolean>(false);
+  const settings = activeItem?.settings ?? defaults;
+  const { scale, mode, naturalness, sharpen, denoise, faceProtect } = settings;
+
+  // Change settings of the selected photo, or of every photo when "Tüm fotoğraflara uygula" is on
+  const updateSettings = (patch: Partial<EnhanceSettings>) => {
+    if (applyToAll || !activeItem) setDefaults((d) => ({ ...d, ...patch }));
+    const targetId = activeItem?.id;
+    setItems((prev) =>
+      prev.map((it) =>
+        applyToAll || it.id === targetId ? { ...it, settings: { ...it.settings, ...patch } } : it
+      )
+    );
+  };
+  const setScale = (v: 1 | 2 | 4) => updateSettings({ scale: v });
+  const setNaturalness = (v: number) => updateSettings({ naturalness: v });
+  const setSharpen = (v: number) => updateSettings({ sharpen: v });
+  const setDenoise = (v: number) => updateSettings({ denoise: v });
+  const setFaceProtect = (v: boolean) => updateSettings({ faceProtect: v });
+
+  // Turning the toggle on copies the selected photo's settings to all photos right away
+  const toggleApplyToAll = () => {
+    const next = !applyToAll;
+    setApplyToAll(next);
+    if (next && activeItem) {
+      const copy = activeItem.settings;
+      setDefaults(copy);
+      setItems((prev) => prev.map((it) => ({ ...it, settings: { ...copy } })));
+    }
+  };
   const [outputFormat, setOutputFormat] = useState<ExportFormat>('png');
   const [jpegQuality, setJpegQuality] = useState<number>(92);
 
@@ -316,6 +364,7 @@ export const EnhanceModule: React.FC<EnhanceModuleProps> = ({
         }
         loaded.push({
           id: `enh_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          settings: { ...defaultsRef.current },
           asset,
           status: 'pending',
           result: null,
@@ -346,39 +395,62 @@ export const EnhanceModule: React.FC<EnhanceModuleProps> = ({
   // ---- "Otomatik Ayar" mini-AI: analyse the active photo and set the sliders; learns from final choices ----
   const autoAnalysisRef = useRef<Map<string, AutoAnalysis>>(new Map());
   const [autoBusy, setAutoBusy] = useState<boolean>(false);
-  const [autoSummary, setAutoSummary] = useState<string>('');
+  const [autoSummaries, setAutoSummaries] = useState<Record<string, string>>({});
+  const autoSummary = activeItem ? autoSummaries[activeItem.id] ?? '' : '';
 
   const handleAutoTune = async () => {
     if (!activeItem || autoBusy) return;
+    // With "apply to all" on, each photo is analysed separately and gets ITS OWN suggestion
+    const targets = applyToAll ? itemsRef.current.slice() : [activeItem];
+    const note = (id: string, text: string) => setAutoSummaries((m) => ({ ...m, [id]: text }));
     setAutoBusy(true);
-    setAutoSummary('Fotoğraf analiz ediliyor…');
     try {
-      const fd = new FormData();
-      fd.append('file', activeItem.asset.file);
-      const r = await fetch('/api/analyze', { method: 'POST', body: fd });
-      if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      const a = (await r.json()) as AutoAnalysis;
-      autoAnalysisRef.current.set(activeItem.id, a);
-      setMode(a.settings.mode);
-      setNaturalness(Math.round(a.settings.naturalness * 100));
-      setSharpen(Math.round(a.settings.sharpen * 100));
-      setDenoise(Math.round(a.settings.denoise * 100));
-      setFaceProtect(a.settings.face_protect);
-      const scaleHint = a.settings.scale !== scale ? ` Önerilen ölçek: ${a.settings.scale}x.` : '';
-      setAutoSummary(`Otomatik ayarlandı: ${a.summary}.${scaleHint}`);
-    } catch {
-      setAutoSummary('Analiz yapılamadı (yapay zekâ servisi yanıt vermedi). Ayarlar değiştirilmedi.');
+      for (const target of targets) {
+        note(target.id, 'Fotoğraf analiz ediliyor…');
+        try {
+          const fd = new FormData();
+          fd.append('file', target.asset.file);
+          const r = await fetch('/api/analyze', { method: 'POST', body: fd });
+          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          const a = (await r.json()) as AutoAnalysis;
+          autoAnalysisRef.current.set(target.id, a);
+          setItems((prev) =>
+            prev.map((it) =>
+              it.id === target.id
+                ? {
+                    ...it,
+                    settings: {
+                      ...it.settings,
+                      mode: a.settings.mode,
+                      naturalness: Math.round(a.settings.naturalness * 100),
+                      sharpen: Math.round(a.settings.sharpen * 100),
+                      denoise: Math.round(a.settings.denoise * 100),
+                      faceProtect: a.settings.face_protect,
+                    },
+                  }
+                : it
+            )
+          );
+          const scaleHint =
+            a.settings.scale !== target.settings.scale ? ` Önerilen ölçek: ${a.settings.scale}x.` : '';
+          note(target.id, `Otomatik ayarlandı: ${a.summary}.${scaleHint}`);
+        } catch {
+          note(target.id, 'Analiz yapılamadı (yapay zekâ servisi yanıt vermedi). Ayarlar değiştirilmedi.');
+        }
+      }
     } finally {
       setAutoBusy(false);
     }
   };
 
   const applyPreset = (preset: EnhancePresetConfig) => {
-    setMode(preset.id);
-    setNaturalness(preset.naturalness);
-    setSharpen(preset.sharpen);
-    setDenoise(preset.denoise);
-    setFaceProtect(preset.faceProtect);
+    updateSettings({
+      mode: preset.id,
+      naturalness: preset.naturalness,
+      sharpen: preset.sharpen,
+      denoise: preset.denoise,
+      faceProtect: preset.faceProtect,
+    });
   };
 
   const cancelItemJob = useCallback((itemId: string, reason: CancelReason) => {
@@ -412,6 +484,7 @@ export const EnhanceModule: React.FC<EnhanceModuleProps> = ({
     async (itemId: string): Promise<EnhanceOutcome> => {
       const target = itemsRef.current.find((it) => it.id === itemId);
       if (!target || jobsRef.current.has(itemId)) return 'canceled';
+      const { scale, mode, naturalness, sharpen, denoise, faceProtect } = target.settings;
 
       const controller = new AbortController();
       const handle: EnhanceJobHandle = { controller, jobId: newJobId(), cancelReason: null };
@@ -746,12 +819,6 @@ export const EnhanceModule: React.FC<EnhanceModuleProps> = ({
       }
     },
     [
-      scale,
-      mode,
-      denoise,
-      sharpen,
-      naturalness,
-      faceProtect,
       outputFormat,
       jpegQuality,
       onRefreshHealth,
@@ -1357,6 +1424,25 @@ export const EnhanceModule: React.FC<EnhanceModuleProps> = ({
             ))}
           </div>
         </section>
+
+        {items.length > 1 && (
+          <label className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-zinc-950/80 border border-zinc-800 cursor-pointer">
+            <div>
+              <div className="text-xs font-medium text-zinc-200">Ayarları tüm fotoğraflara uygula</div>
+              <div className="text-[10px] text-zinc-400">
+                {applyToAll
+                  ? 'Açık: yaptığın değişiklik bütün fotoğraflara gider.'
+                  : 'Kapalı: ayarlar yalnızca seçili fotoğrafa aittir.'}
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={applyToAll}
+              onChange={toggleApplyToAll}
+              className="w-4 h-4 accent-indigo-500 shrink-0"
+            />
+          </label>
+        )}
 
         {/* Mini-AI: automatic settings from photo analysis (learns from the user's final choices) */}
         <section className="space-y-1.5 pt-2 border-t border-zinc-800/80">
