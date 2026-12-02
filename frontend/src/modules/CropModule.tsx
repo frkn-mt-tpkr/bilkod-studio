@@ -268,6 +268,9 @@ const BatchCropCard: React.FC<BatchCropCardProps> = ({
   }, [item, targetWidth, targetHeight]);
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    // Clicks on the card's own buttons (rotate / enlarge / remove) must NOT start a pan-drag: pointer capture
+    // would redirect the click to this container and the button would never fire.
+    if ((e.target as HTMLElement).closest('button')) return;
     onSelect();
     e.currentTarget.setPointerCapture(e.pointerId);
     dragRef.current = {
@@ -337,7 +340,10 @@ const BatchCropCard: React.FC<BatchCropCardProps> = ({
           #{index + 1}
         </span>
 
-        <div className="absolute top-1.5 right-1.5 flex items-center gap-1">
+        <div
+          className="absolute top-1.5 right-1.5 flex items-center gap-1 z-10"
+          onPointerDown={(e) => e.stopPropagation()}
+        >
           <button
             type="button"
             title="90° Döndür"
@@ -705,7 +711,9 @@ export const CropModule: React.FC<CropModuleProps> = ({
       targetDimensions.height,
       false
     );
-  }, [activeItem, targetDimensions.width, targetDimensions.height]);
+    // `viewMode`: the single-view canvas is re-mounted when coming back from the grid ("Tekli Büyüt"), so it
+    // must be redrawn even if the active photo itself did not change.
+  }, [activeItem, targetDimensions.width, targetDimensions.height, viewMode]);
 
   const updateItemById = useCallback(
     (id: string, updater: (prev: CropItemState) => CropItemState) => {
@@ -950,6 +958,7 @@ export const CropModule: React.FC<CropModuleProps> = ({
   // Pointer drag pan handlers
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!activeItem) return;
+    if ((e.target as HTMLElement).closest('button, input, select, textarea, a')) return;
     e.currentTarget.setPointerCapture(e.pointerId);
     dragStateRef.current = {
       pointerId: e.pointerId,

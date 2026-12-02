@@ -1158,6 +1158,8 @@ export const EnhanceModule: React.FC<EnhanceModuleProps> = ({
               ref={compareContainerRef}
               onPointerDown={(e) => {
                 if (!result) return;
+                // Buttons inside the compare area (e.g. İptal on the processing overlay) must stay clickable
+                if ((e.target as HTMLElement).closest('button, input, select, textarea, a')) return;
                 e.currentTarget.setPointerCapture(e.pointerId);
                 isDraggingSplitRef.current = true;
                 updateSplitFromClientX(e.clientX);

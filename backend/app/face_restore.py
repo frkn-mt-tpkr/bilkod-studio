@@ -89,6 +89,7 @@ _BACKEND_DIR = Path(__file__).resolve().parent.parent
 _CONVERT_VENV = _BACKEND_DIR / ".gfpgan-convert"
 _EXPORTER = _BACKEND_DIR / "tools" / "gfpgan_export.py"
 _prepare_failed = False
+last_prepare_error = ""
 FIRST_RUN_PREFIX = "Yüz onarım modeli ilk kez hazırlanıyor"
 
 
@@ -151,7 +152,7 @@ def ensure_model(progress=None) -> bool:
     convert it to ONNX locally, verify it, then delete the .pth and the temporary PyTorch environment.
     `progress(message)` receives Turkish status text. Returns True when the model is ready.
     """
-    global _prepare_failed
+    global _prepare_failed, last_prepare_error
     if find_face_model() is not None:
         return True
     if not (FACE_RESTORE_ENABLED and AUTO_DOWNLOAD) or _prepare_failed:
@@ -165,10 +166,24 @@ def ensure_model(progress=None) -> bool:
     try:
         pth = _download_official_pth(progress)
         py = _convert_python(progress)
-        _say(progress, "Yüz onarım modeli ilk kez hazırlanıyor — 3/3 dönüştürülüyor (1-3 dk)...")
-        r = subprocess.run([py, str(_EXPORTER), str(pth), str(target)], capture_output=True, text=True)
+        # The one-time conversion needs ~1-1.5 GB RAM. On a busy 8 GB PC retry with waits instead of giving up.
+        import time as _time
+
+        for attempt in range(1, 5):
+            _say(progress, f"Yüz onarım modeli ilk kez hazırlanıyor — 3/3 dönüştürülüyor (1-3 dk, deneme {attempt}/4)...")
+            r = subprocess.run([py, str(_EXPORTER), str(pth), str(target)], capture_output=True, text=True)
+            if r.returncode == 0 and target.exists():
+                break
+            low_mem = "alloc" in (r.stderr or "").lower() or "memory" in (r.stderr or "").lower()
+            if not low_mem or attempt == 4:
+                break
+            for remaining in range(30 * attempt, 0, -1):
+                _say(progress, f"Yüz onarım modeli ilk kez hazırlanıyor — bellek yetersiz, {remaining} sn sonra tekrar denenecek. Diğer programları kapatmak hızlandırır.")
+                _time.sleep(1.0)
         if r.returncode != 0 or not target.exists():
-            raise RuntimeError((r.stderr or r.stdout or "dönüştürme başarısız")[-400:])
+            # Keep only the last meaningful line (warnings are noise)
+            lines = [ln for ln in (r.stderr or r.stdout or "").splitlines() if ln.strip() and "Warning" not in ln]
+            raise RuntimeError(lines[-1][-300:] if lines else "dönüştürme başarısız")
         ort.InferenceSession(str(target), providers=["CPUExecutionProvider"])  # sanity check
         try:
             pth.unlink()
@@ -176,13 +191,19 @@ def ensure_model(progress=None) -> bool:
             pass
         shutil.rmtree(_CONVERT_VENV, ignore_errors=True)
         return True
-    except Exception:
+    except Exception as exc:
         _prepare_failed = True
+        last_prepare_error = str(exc)[-300:]
         try:
-            if target.exists():
-                target.unlink()
+            (MODELS_DIR / "gfpgan_prepare_error.log").write_text(repr(exc), encoding="utf-8")
         except OSError:
             pass
+        for leftover in (target, target.with_name(target.name + ".data")):
+            try:
+                if leftover.exists():
+                    leftover.unlink()
+            except OSError:
+                pass
         return False
 
 

@@ -933,9 +933,12 @@ def enhance_image_bytes(
             and not face_restore.is_available()
             and face_restore.detect_face_landmarks(final_rgb)
         ):
-            # First photo with a face: fetch the 340 MB GFPGAN model once (too big for the git repo).
             # First photo with a face: fetch GFPGAN from TencentARC's official release and convert it once.
-            face_restore.ensure_model(lambda msg: prog.update(stage=msg))
+            if not face_restore.ensure_model(lambda msg: prog.update(stage=msg)):
+                face_warning = (
+                    "Yüz onarım modeli hazırlanamadı (internet/bellek). Fotoğraf yüz onarımı olmadan işlendi; "
+                    "uygulamayı yeniden başlatıp tekrar deneyin."
+                )
         if face_restore.is_available():
             prog.check_cancelled()
             prog.update(pct=93, stage="Yüzler netleştiriliyor (GFPGAN)...")

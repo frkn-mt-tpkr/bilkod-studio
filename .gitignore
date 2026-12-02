@@ -14,6 +14,8 @@ build/
 # AI model weights: small models (Real-ESRGAN 4.6 MB, YuNet 0.2 MB) ARE committed so the app works after clone.
 # GFPGAN is NOT redistributed: the app downloads the official TencentARC .pth and converts it locally.
 backend/models/gfpgan*.onnx
+backend/models/gfpgan*.onnx.data
+backend/models/*.tmp
 backend/models/*.pth
 backend/.gfpgan-convert/
 backend/models/.*.tmp
@@ -34,3 +36,4 @@ backend/data/
 
 # AI assistant config (local only)
 .agents/
+backend/models/*.log
