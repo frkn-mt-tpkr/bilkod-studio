@@ -33,6 +33,10 @@ ROOT_DIR = pathlib.Path(__file__).resolve().parent.parent
 BACKEND_DIR = ROOT_DIR / "backend"
 FRONTEND_DIR = ROOT_DIR / "frontend"
 VENV_PY = BACKEND_DIR / ".venv" / "Scripts" / "python.exe"
+if os.name != "nt":
+    # macOS / Linux: never the Windows venv (a folder copied from Windows has one; on Linux its python.exe even
+    # starts through Wine and fails). The .command / .sh starter already runs this file with the right Python.
+    VENV_PY = pathlib.Path(sys.executable)
 
 BACKEND_HEALTH = "http://127.0.0.1:8000/api/health"
 FRONTEND_URL = "http://127.0.0.1:5173/"
@@ -269,8 +273,24 @@ def studio_closed(p: dict | None) -> bool:
     return since_bye is None  # no goodbye at all (browser crashed / killed): all tabs went stale
 
 
+def _stop_on_signals() -> None:
+    """macOS / Linux only: closing the terminal window (SIGHUP) or a kill (SIGTERM) also stops both services,
+    like the Windows job object does. Never called on Windows."""
+    import signal
+
+    def handler(_sig, _frame) -> None:
+        _cleanup()
+        raise SystemExit(0)
+
+    for name in ("SIGHUP", "SIGTERM"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), handler)
+
+
 def main() -> int:
     _create_job_object()
+    if os.name != "nt":
+        _stop_on_signals()
     py_exe = str(VENV_PY if VENV_PY.exists() else pathlib.Path(sys.executable))
     self_test = "--self-test" in sys.argv
     no_browser = "--no-browser" in sys.argv or self_test
