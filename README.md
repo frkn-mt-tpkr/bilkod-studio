@@ -3,14 +3,14 @@
 **Bilgisayarında, internete fotoğraf göndermeden çalışan sosyal medya görsel stüdyosu.**
 
 Bilkod Studio, **Bilkod topluluğu** için geliştirilmiş, tamamen yerel çalışan açık kaynaklı bir fotoğraf aracıdır.
-Fotoğrafların bilgisayarından hiç çıkmaz: yapay zekâ modelleri senin işlemcinde çalışır.
+Fotoğrafların bilgisayarından hiç çıkmaz: yapay zekâ modelleri senin bilgisayarında, varsa ekran kartında yoksa işlemcide çalışır. Windows, macOS ve Linux'ta çalışır.
 
 ## Neler yapabilir?
 
 | Modül | Ne işe yarar |
 |---|---|
-| **1. Akıllı Kırpma** | 1:1, 4:5, 3:4, 4:3, 9:16 ve özel boyutlar. Yüzü ve konuyu otomatik ortalar, tekli veya toplu (`.zip`) dışa aktarır. |
-| **2. Kalite Artırma (AI)** | DAT-2 ile 1x / 2x / 4x netleştirme, RestoreFormer++ ile yüz belirginleştirme. Ekran kartı varsa onu, yoksa işlemciyi kullanır. |
+| **1. Akıllı Kırpma** | 1:1, 4:5, 3:4, 4:3, 9:16, özel boyut ve **Serbest Kırp** (kenarları sürükle, **✓ Kırp**). Yüzü ve konuyu otomatik ortalar, tekli veya toplu (`.zip`) dışa aktarır. |
+| **2. Kalite Artırma (AI)** | DAT-2 ile 1x / 2x / 4x netleştirme, RestoreFormer++ ile yüz belirginleştirme, her fotoğrafa ayrı otomatik ayar ve tahmini süre. |
 | **3. Post Editörü** | Parlaklık, kontrast, doygunluk, sıcaklık, vinyet. Sürüklenebilir metin katmanları ve kendi `.ttf` / `.otf` fontların. |
 | **4. Story Stüdyosu** | 1080×1920 hazır Story ve soru şablonları, Instagram güvenli alan rehberi. |
 
@@ -22,14 +22,15 @@ Diğer özellikler: `.HEIC` / `.HEIF` desteği, çoklu fotoğraf kuyruğu ve tek
 - [Python 3.11 veya üstü](https://www.python.org/downloads/). Kurulumda **"Add python.exe to PATH"** kutusunu işaretle.
 - [Node.js LTS](https://nodejs.org/) (18 veya üstü)
 
-**2. Depoyu indir.** İkisinden biri yeterli:
-- GitHub sayfasında **Code → Download ZIP**'e bas ve ZIP'i bir klasöre çıkar, ya da
+**2. İndir ve bir klasöre çıkar.** Biri yeterli:
+- **[İndirme sayfası](https://frkn-mt-tpkr.github.io/bilkod-studio/)**: sistemini anlayıp doğru ZIP'i verir.
+- [Releases](https://github.com/frkn-mt-tpkr/bilkod-studio/releases/latest): kendi sisteminin ZIP'ini seç (`Bilkod-Studio-Windows.zip`, `-Mac.zip`, `-Linux.zip`).
 - `git clone https://github.com/frkn-mt-tpkr/bilkod-studio.git`
 
 **3. Başlat.** Tarayıcıda stüdyo açılır: `http://localhost:5173`
 - **Windows:** `Bilkod Studio (Windows).bat` dosyasına çift tıkla.
-- **macOS:** Terminal'de proje klasörüne gir ve bir kez `chmod +x "Bilkod Studio (Mac).command"` yaz. Sonra `Bilkod Studio (Mac).command` dosyasına çift tıkla. İlk açılışta "tanımlanamayan geliştirici" uyarısı çıkarsa dosyaya sağ tıklayıp **Aç**'ı seç.
-- **Linux:** Terminal'de proje klasörüne gir, bir kez `chmod +x "Bilkod Studio (Linux).sh"` yaz, sonra `./"Bilkod Studio (Linux).sh"` ile başlat. Ubuntu/Debian'da Python sanal ortamı için gerekirse önce `sudo apt install python3-venv` kur.
+- **macOS:** `Bilkod Studio (Mac).command` dosyasına sağ tıklayıp **Aç**'ı seç (ilk seferde "tanımlanamayan geliştirici" uyarısı için; sonra çift tıklamak yeterli). Açılmazsa Terminal'de klasöre girip bir kez `chmod +x "Bilkod Studio (Mac).command"` yaz.
+- **Linux:** Terminal'de klasöre gir ve `./"Bilkod Studio (Linux).sh"` ile başlat (izin hatası verirse önce `chmod +x "Bilkod Studio (Linux).sh"`). Ubuntu/Debian'da gerekirse önce `sudo apt install python3-venv` kur.
 
 Başka hiçbir dosyayı elle indirmen ya da bir yere koyman gerekmez. İlk açılışta başlatıcı gerekenleri kendisi kurar. Bu birkaç dakika sürebilir ve yalnızca bir kez olur:
 - Python paketleri ve arayüz paketleri kurulur, arayüz derlenir.
@@ -47,10 +48,14 @@ Sonraki açılışlar birkaç saniye sürer. **Kapatmak için tarayıcıdaki st�
    - **Netlik gücü:** 0 düz büyütme, 80 yapay zekâ netliği, 100 ekstra keskin.
    - **Yüz belirginleştirme:** 0 kapalı, yükseldikçe daha belirgin.
    - **Ekstra AI** (isteğe bağlı): saç, kaş ve kirpik gibi detayları daha da güçlendirir. Biraz daha uzun sürer.
-3. **Netleştir**'e bas, önce/sonra çizgisiyle karşılaştır, indir.
+3. **Kaliteyi Artır**'a bas. Butonun altında tahmini süre yazar (bilgisayarındaki ilk fotoğrafta süre ölçülür). Önce/sonra çizgisiyle karşılaştır, indir ya da Post / Story modülüne aktar.
 
 Her fotoğrafın ayarı kendine aittir. "Tüm fotoğraflara uygula" açıksa değişiklik hepsine gider.
+
+Kırpma modülünden **Kalite Artırma**'ya gönderilen fotoğraf gerçek çözünürlüğüyle işlenir ve sonunda seçtiğin post boyutuna getirilir.
 
 ## Lisans
 
 Kod [MIT](LICENSE) lisanslıdır. Modellerin lisansları [`licenses/`](licenses/) klasöründe ve [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) dosyasındadır.
+
+Netleştirme modeli: [4xRealWebPhoto v4 DAT2](https://huggingface.co/Phips/4xRealWebPhoto_v4_dat2), Philip Hofmann (Phhofm), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Yüz modeli: [RestoreFormer++](https://github.com/wzhouxiff/RestoreFormerPlusPlus) (Apache-2.0). Yüz bulma: [YuNet](https://github.com/opencv/opencv_zoo) (MIT).

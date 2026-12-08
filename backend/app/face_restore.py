@@ -36,7 +36,7 @@ except ImportError:  # pragma: no cover
 from .sr_engine import GPU_PROVIDER, MODELS_DIR, gpu_available, make_session
 from .vision_ops import _YUNET_LOCK, _get_yunet_detector
 
-# FFHQ 5-point alignment template for a 512x512 face crop (yüz modeli / facexlib convention)
+# FFHQ 5-point alignment template for a 512x512 face crop, from facexlib (MIT, licenses/facexlib_LICENSE.txt)
 FFHQ_TEMPLATE_512 = np.array(
     [
         [192.98138, 239.94708],

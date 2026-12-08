@@ -1,0 +1,33 @@
+# Builds one ZIP per operating system and attaches them to the GitHub release.
+# Runs when a release is published (or by hand from the Actions tab); never on a normal push.
+name: Release ZIPs
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to attach the ZIPs to (e.g. v1.1.0)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  zips:
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name || inputs.tag }}
+
+      - name: Build per-OS ZIPs
+        run: bash tools/make_release_zips.sh dist-zips
+
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" dist-zips/*.zip --clobber

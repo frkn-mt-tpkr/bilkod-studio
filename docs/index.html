@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bilkod Studio indir</title>
+<meta name="description" content="Bilkod topluluğu için, bilgisayarında çalışan yapay zekâlı fotoğraf stüdyosu.">
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 24px;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    background: radial-gradient(circle at 30% 10%, #2a1f4d 0%, #0f0f17 60%); color: #ececf1;
+  }
+  main { width: 100%; max-width: 560px; text-align: center; }
+  h1 { font-size: 2.4rem; margin: 0 0 8px; letter-spacing: -0.02em; }
+  .tag { color: #a9a9bd; margin: 0 0 32px; line-height: 1.5; }
+  .main-btn {
+    display: inline-block; padding: 16px 32px; border-radius: 14px; font-size: 1.15rem; font-weight: 600;
+    background: linear-gradient(135deg, #8b5cf6, #ec4899); color: #fff; text-decoration: none;
+    box-shadow: 0 10px 30px rgba(139, 92, 246, 0.35);
+  }
+  .main-btn:hover { filter: brightness(1.08); }
+  .hint { color: #a9a9bd; font-size: 0.95rem; margin: 14px 0 0; min-height: 1.4em; }
+  .others { margin-top: 28px; color: #a9a9bd; font-size: 0.95rem; }
+  .others a { color: #c4b5fd; margin: 0 8px; }
+  .steps { text-align: left; margin-top: 36px; padding: 20px 24px; background: rgba(255,255,255,0.05);
+    border: 1px solid rgba(255,255,255,0.08); border-radius: 14px; line-height: 1.6; font-size: 0.95rem; }
+  .steps h2 { font-size: 1rem; margin: 0 0 8px; }
+  .steps ol { margin: 0; padding-left: 20px; }
+  .steps a { color: #c4b5fd; }
+  code { background: rgba(255,255,255,0.08); padding: 1px 6px; border-radius: 6px; }
+  footer { margin-top: 28px; font-size: 0.85rem; color: #77778a; }
+  footer a { color: #a9a9bd; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Bilkod Studio</h1>
+  <p class="tag">Bilkod topluluğu için, bilgisayarında çalışan yapay zekâlı fotoğraf stüdyosu.<br>Fotoğrafların internete gönderilmez.</p>
+
+  <a id="main" class="main-btn" href="https://github.com/frkn-mt-tpkr/bilkod-studio/releases/latest">İndir</a>
+  <p id="hint" class="hint"></p>
+
+  <div class="others">Diğer sistemler:
+    <a href="https://github.com/frkn-mt-tpkr/bilkod-studio/releases/latest/download/Bilkod-Studio-Windows.zip">Windows</a>
+    <a href="https://github.com/frkn-mt-tpkr/bilkod-studio/releases/latest/download/Bilkod-Studio-Mac.zip">macOS</a>
+    <a href="https://github.com/frkn-mt-tpkr/bilkod-studio/releases/latest/download/Bilkod-Studio-Linux.zip">Linux</a>
+  </div>
+
+  <div class="steps" id="steps">
+    <h2>Kurulum</h2>
+    <ol>
+      <li>Bilgisayarında yoksa <a href="https://www.python.org/downloads/">Python 3.11+</a> ve <a href="https://nodejs.org/">Node.js LTS</a> kur.</li>
+      <li>ZIP'i bir klasöre çıkar.</li>
+      <li id="run">Klasördeki başlatıcıya çift tıkla. İlk açılış birkaç dakika sürer.</li>
+    </ol>
+  </div>
+
+  <footer><a href="https://github.com/frkn-mt-tpkr/bilkod-studio">Kaynak kod</a> · MIT lisansı</footer>
+</main>
+<script>
+  (function () {
+    var base = "https://github.com/frkn-mt-tpkr/bilkod-studio/releases/latest/download/";
+    var ua = navigator.userAgent || "";
+    var plat = ((navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || "").toLowerCase();
+    var touchMac = /mac/.test(plat) && navigator.maxTouchPoints > 1; // iPad shows itself as a Mac
+    var os = null;
+    var uaMobile = navigator.userAgentData && navigator.userAgentData.mobile;
+    if (/android|iphone|ipad|ipod/i.test(ua) || touchMac || uaMobile) os = "mobile";
+    else if (/win/.test(plat) || /windows/i.test(ua)) os = "Windows";
+    else if (/mac/.test(plat) || /mac os x/i.test(ua)) os = "Mac";
+    else if (/linux|x11|cros/.test(plat) || /linux|x11/i.test(ua)) os = "Linux";
+
+    var btn = document.getElementById("main");
+    var hint = document.getElementById("hint");
+    var run = document.getElementById("run");
+    var names = { Windows: "Windows", Mac: "macOS", Linux: "Linux" };
+
+    if (os === "mobile") {
+      btn.textContent = "Tüm sürümler";
+      hint.textContent = "Bilkod Studio bilgisayarda çalışır. Bu sayfayı bilgisayarından aç.";
+      return;
+    }
+    if (!os) {
+      btn.textContent = "Tüm sürümler";
+      hint.textContent = "Sistemini anlayamadık, aşağıdan seç.";
+      return;
+    }
+    btn.href = base + "Bilkod-Studio-" + os + ".zip";
+    btn.textContent = names[os] + " için indir";
+    hint.textContent = names[os] + " kullandığını gördük. Yanlışsa aşağıdan seç.";
+    if (os === "Windows") run.innerHTML = "Klasördeki <code>Bilkod Studio (Windows).bat</code> dosyasına çift tıkla. İlk açılış birkaç dakika sürer.";
+    if (os === "Mac") run.innerHTML = "<code>Bilkod Studio (Mac).command</code> dosyasına sağ tıklayıp <b>Aç</b>'ı seç (ilk seferde). İlk açılış birkaç dakika sürer.";
+    if (os === "Linux") run.innerHTML = "Terminalde klasöre girip <code>./\"Bilkod Studio (Linux).sh\"</code> yaz. Gerekirse önce <code>sudo apt install python3-venv</code>. İlk açılış birkaç dakika sürer.";
+  })();
+</script>
+</body>
+</html>

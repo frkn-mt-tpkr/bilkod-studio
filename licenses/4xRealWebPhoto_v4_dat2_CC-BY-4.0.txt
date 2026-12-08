@@ -1,0 +1,15 @@
+4xRealWebPhoto_v4_dat2
+
+Creator:   Philip Hofmann (Phhofm, Hugging Face: Phips)
+Source:    https://huggingface.co/Phips/4xRealWebPhoto_v4_dat2
+License:   Creative Commons Attribution 4.0 International (CC BY 4.0)
+           https://creativecommons.org/licenses/by/4.0/
+           Full legal code: https://creativecommons.org/licenses/by/4.0/legalcode
+
+File in this repository: backend/models/4xRealWebPhoto_v4_dat2.onnx
+This is the official file 4xRealWebPhoto_v4_fp32_opset17.onnx from the source above, renamed only;
+its content is unchanged (SHA-256 a9a3a9099e0108b793556ed9cf2123a61a727bbc611dd8d93475f7144596589e).
+
+The licensor offers the material as-is and as-available, without warranties of any kind
+(see section 5 of the license, "Disclaimer of Warranties and Limitation of Liability").
+No endorsement of this project by the creator is implied.
