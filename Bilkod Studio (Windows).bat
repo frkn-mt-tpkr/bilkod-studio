@@ -11,7 +11,7 @@ if not defined PYEXE (
 if not exist "backend\.venv\Scripts\python.exe" (
     if not defined PYEXE (
         echo [HATA] Python bulunamadi. https://www.python.org/downloads/ adresinden Python 3.11+ kurun.
-        echo        Kurulumda "Add python.exe to PATH" kutusunu isaretleyin, sonra baslat.bat'i tekrar calistirin.
+        echo        Kurulumda "Add python.exe to PATH" kutusunu isaretleyin, sonra bu dosyayi tekrar calistirin.
         pause
         exit /b 1
     )

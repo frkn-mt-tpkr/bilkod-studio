@@ -1,4 +1,7 @@
-"""Bulletproof single-window Windows launcher for Bilkod Studio (`baslat.bat` entrypoint).
+"""Single-window launcher for Bilkod Studio ("Bilkod Studio (Windows).bat" / "Bilkod Studio (Mac).command").
+
+- Closes itself (and both services) once the studio tab is closed in the browser: the page reports in to
+  /api/presence; a refresh does not count as closing.
 
 - Starts backend and frontend DIRECTLY (no child cmd.exe windows, no shell, no quoting).
 - Binds both child processes to a Windows Job Object so closing THIS single black
@@ -34,6 +37,9 @@ VENV_PY = BACKEND_DIR / ".venv" / "Scripts" / "python.exe"
 BACKEND_HEALTH = "http://127.0.0.1:8000/api/health"
 FRONTEND_URL = "http://127.0.0.1:5173/"
 BROWSER_URL = "http://localhost:5173"
+PRESENCE_URL = "http://127.0.0.1:8000/api/presence"
+MAX_RESTARTS = 5  # per service, within 10 minutes
+CLOSE_AFTER_BYE_SECONDS = 20.0 # tab closed: wait this long for a refresh / another tab before shutting down
 
 # Processes we spawn, tracked for cleanup.
 _children: list[subprocess.Popen] = []
@@ -243,6 +249,26 @@ def report_early_exit(name: str, proc: subprocess.Popen | None) -> bool:
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
+def _presence() -> dict | None:
+    try:
+        with urllib.request.urlopen(PRESENCE_URL, timeout=3) as resp:
+            import json
+
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        return None
+
+
+def studio_closed(p: dict | None) -> bool:
+    """True when the user closed the studio: no open tab is left (closed with goodbye, or silent for 5 min)."""
+    if not p or not p.get("ever_opened") or p.get("open_tabs", 1) > 0:
+        return False
+    since_bye = p.get("seconds_since_bye")
+    if since_bye is not None and since_bye >= CLOSE_AFTER_BYE_SECONDS:
+        return True
+    return since_bye is None  # no goodbye at all (browser crashed / killed): all tabs went stale
+
+
 def main() -> int:
     _create_job_object()
     py_exe = str(VENV_PY if VENV_PY.exists() else pathlib.Path(sys.executable))
@@ -284,19 +310,52 @@ def main() -> int:
         open_browser_reliably(BROWSER_URL)
 
     print("\n============================================================")
-    print("  Uygulama calisiyor! Kapatmak icin bu pencereyi kapatabilir")
-    print("  veya Ctrl+C tuslayabilirsiniz.")
+    print("  Uygulama calisiyor! Tarayicidaki Bilkod Studio sekmesini")
+    print("  kapatinca uygulama da kendiliginden kapanir.")
     print("============================================================")
+
+    services = [
+        {"name": "AI servisi", "port": 8000, "start": start_backend, "proc": backend, "restarts": []},
+        {"name": "Arayuz", "port": 5173, "start": start_frontend, "proc": frontend, "restarts": []},
+    ]
 
     # Stay on guard in this single window until closed / Ctrl+C.
     try:
+        last_tick = time.monotonic()
+        next_presence = last_tick + 2.0
         while True:
             time.sleep(0.5)
-            for proc in _children:
-                if proc.poll() is not None:
-                    print(f"\n[HATA] Bir servis beklenmedik sekilde kapandi (cikis kodu: {proc.returncode}).")
+            now = time.monotonic()
+            if now - last_tick > 30.0:
+                # the computer slept: give the page time to report in again before judging
+                next_presence = now + 60.0
+            last_tick = now
+            if now >= next_presence:
+                next_presence = now + 2.0
+                if studio_closed(_presence()):
+                    print("\nStudyo sekmesi kapatildi, uygulama kapatiliyor...")
                     _cleanup()
-                    return 1
+                    return 0
+                # Keep both services alive: one that stopped (a crash, or one this window did not start and
+                # that was closed elsewhere) is started again instead of leaving a dead page behind.
+                for svc in services:
+                    proc = svc["proc"]
+                    if proc is not None and proc.poll() is not None:
+                        print(f"\n[Uyari] {svc['name']} kapandi (cikis kodu: {proc.returncode}).")
+                        if proc in _children:
+                            _children.remove(proc)
+                        svc["proc"] = None
+                    if svc["proc"] is None and not is_port_open("127.0.0.1", svc["port"]):
+                        recent = [t for t in svc["restarts"] if now - t < 600.0]
+                        if len(recent) >= MAX_RESTARTS:
+                            print(f"[HATA] {svc['name']} 10 dakikada {MAX_RESTARTS} kez kapandi, uygulama kapatiliyor.")
+                            _cleanup()
+                            return 1
+                        recent.append(now)
+                        svc["restarts"] = recent
+                        print(f"[Bilgi] {svc['name']} yeniden baslatiliyor...")
+                        svc["proc"] = svc["start"](py_exe)
+                        next_presence = time.monotonic() + 15.0  # let it come up before checking again
     except KeyboardInterrupt:
         print("\nKapatiliyor...")
         _cleanup()
