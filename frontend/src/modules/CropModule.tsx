@@ -21,6 +21,7 @@ import {
   Files,
 } from 'lucide-react';
 import { ExportFormat, ModuleId, TransferredAsset } from '../types/studio';
+import { setTargetSize } from '../utils/transferHints';
 import {
   IMAGE_ACCEPT_ATTR,
   LoadedImageAsset,
@@ -52,7 +53,36 @@ const CROP_PRESETS: CropPreset[] = [
   { id: '9:16', label: '9:16 Story', subLabel: '1080×1920', width: 1080, height: 1920 },
   { id: 'original', label: 'Orijinal Boyut', subLabel: 'HEIC → JPG/PNG', width: 1080, height: 1080 },
   { id: 'custom', label: 'Özel Çözünürlük', subLabel: 'Genişlik×Yükseklik', width: 1200, height: 1500 },
+  { id: 'free', label: 'Serbest Kırp', subLabel: 'Kenarları sürükle', width: 1080, height: 1080 },
 ];
+
+/** "Serbest Kırp": how much is cut off each side, as a fraction of the (rotated) photo. */
+interface FreeCrop {
+  l: number;
+  t: number;
+  r: number;
+  b: number;
+}
+const NO_CROP: FreeCrop = { l: 0, t: 0, r: 0, b: 0 };
+const FREE_MIN_PART = 0.05; // the kept area is never thinner than 5% of the photo
+
+function rotatedSize(item: { asset: { width: number; height: number }; rotation90: number }) {
+  const swapped = Math.abs(item.rotation90) % 180 === 90;
+  return swapped
+    ? { w: item.asset.height, h: item.asset.width }
+    : { w: item.asset.width, h: item.asset.height };
+}
+
+/** Kept area of a free crop in rotated-photo pixels. */
+function freeCropRect(item: CropItemState) {
+  const { w, h } = rotatedSize(item);
+  const c = item.crop ?? NO_CROP;
+  const x0 = Math.round(c.l * w);
+  const y0 = Math.round(c.t * h);
+  const x1 = Math.max(x0 + 1, Math.round((1 - c.r) * w));
+  const y1 = Math.max(y0 + 1, Math.round((1 - c.b) * h));
+  return { x0, y0, w: x1 - x0, h: y1 - y0, fullW: w, fullH: h };
+}
 
 interface CropItemState {
   asset: LoadedImageAsset;
@@ -69,6 +99,8 @@ interface CropItemState {
   presetId: string;
   customW: number;
   customH: number;
+  /** Only for presetId 'free' */
+  crop?: FreeCrop;
 }
 
 const DEFAULT_PRESET_ID = '4:5';
@@ -159,6 +191,30 @@ function renderCropItemToCanvas(
   const outW = canvas.width;
   const outH = canvas.height;
   const renderRatio = outW / Math.max(1, logicalTargetW);
+
+  if (item.presetId === 'free') {
+    // Real pixels 1:1, only the kept area: no zoom, no stretching
+    const r = freeCropRect(item);
+    const s = renderRatio * (logicalTargetW / Math.max(1, r.w));
+    ctx.save();
+    ctx.fillStyle = '#09090b';
+    ctx.fillRect(0, 0, outW, outH);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    if (item.brightness !== 0 || item.contrast !== 0 || item.saturation !== 0) {
+      ctx.filter = `brightness(${100 + item.brightness}%) contrast(${100 + item.contrast}%) saturate(${100 + item.saturation}%)`;
+    }
+    const prepared = useMultiStepDownscale
+      ? prepareHighQualitySource(item.asset.drawable, item.asset.width, item.asset.height, item.asset.width * s, item.asset.height * s)
+      : { drawable: item.asset.drawable, width: item.asset.width, height: item.asset.height };
+    const k = s * (item.asset.width / Math.max(1, prepared.width));
+    ctx.translate((r.fullW / 2 - r.x0) * s, (r.fullH / 2 - r.y0) * s);
+    ctx.rotate((((item.rotation90 + item.fineAngle) % 360) * Math.PI) / 180);
+    ctx.scale(k, k);
+    ctx.drawImage(prepared.drawable, -prepared.width / 2, -prepared.height / 2, prepared.width, prepared.height);
+    ctx.restore();
+    return;
+  }
 
   ctx.save();
   ctx.clearRect(0, 0, outW, outH);
@@ -464,6 +520,10 @@ export const CropModule: React.FC<CropModuleProps> = ({
         const h = swapped ? item.asset.width : item.asset.height;
         return clampCanvasDimensions(w, h);
       }
+      if (pid === 'free' && item) {
+        const r = freeCropRect(item);
+        return clampCanvasDimensions(r.w, r.h);
+      }
       if (pid === 'custom') {
         const cw = item ? item.customW : defaultCustomW;
         const ch = item ? item.customH : defaultCustomH;
@@ -484,6 +544,16 @@ export const CropModule: React.FC<CropModuleProps> = ({
     () => getDimensionsForItem(activeItem),
     [getDimensionsForItem, activeItem]
   );
+  const previewDims = useMemo(() => {
+    if (activeItem?.presetId === 'free') {
+      // the big preview shows the WHOLE photo with the crop frame on top
+      const { w, h } = rotatedSize(activeItem);
+      return clampCanvasDimensions(w, h);
+    }
+    return getDimensionsForItem(activeItem);
+  }, [getDimensionsForItem, activeItem]);
+  const isFree = activeItem?.presetId === 'free';
+  const freeDragRef = useRef<{ pointerId: number; edge: 'l' | 't' | 'r' | 'b' | 'move'; startX: number; startY: number; start: FreeCrop } | null>(null);
 
   // What the sidebar shows: the ACTIVE photo's own format
   const presetId = activeItem ? activeItem.presetId : defaultPresetId;
@@ -631,15 +701,16 @@ export const CropModule: React.FC<CropModuleProps> = ({
           try {
             const asset = await loadImageAsset(f);
             const newDims = computeDimsForPreset(null, defaultPresetId);
-            const itemTargetW = defaultPresetId === 'original' ? asset.width : newDims.width;
-            const itemTargetH = defaultPresetId === 'original' ? asset.height : newDims.height;
+            const whole = defaultPresetId === 'original' || defaultPresetId === 'free';
+            const itemTargetW = whole ? asset.width : newDims.width;
+            const itemTargetH = whole ? asset.height : newDims.height;
             const smart =
-              defaultPresetId === 'original'
+              whole
                 ? {
                     zoom: 1,
                     panX: 0,
                     panY: 0,
-                    smartBadge: asset.wasHeic ? 'HEIC → Orijinal Boyut' : 'Orijinal Boyut',
+                    smartBadge: defaultPresetId === 'free' ? 'Serbest Kırp' : asset.wasHeic ? 'HEIC → Orijinal Boyut' : 'Orijinal Boyut',
                   }
                 : await computeSmartFraming(asset, itemTargetW, itemTargetH);
             newItems.push({
@@ -719,10 +790,10 @@ export const CropModule: React.FC<CropModuleProps> = ({
     const maxPreviewSide = 1280;
     const scaleDown = Math.min(
       1,
-      maxPreviewSide / Math.max(targetDimensions.width, targetDimensions.height)
+      maxPreviewSide / Math.max(previewDims.width, previewDims.height)
     );
-    const pW = Math.max(64, Math.round(targetDimensions.width * scaleDown));
-    const pH = Math.max(64, Math.round(targetDimensions.height * scaleDown));
+    const pW = Math.max(64, Math.round(previewDims.width * scaleDown));
+    const pH = Math.max(64, Math.round(previewDims.height * scaleDown));
 
     if (canvas.width !== pW || canvas.height !== pH) {
       canvas.width = pW;
@@ -731,14 +802,14 @@ export const CropModule: React.FC<CropModuleProps> = ({
 
     renderCropItemToCanvas(
       canvas,
-      activeItem,
-      targetDimensions.width,
-      targetDimensions.height,
+      activeItem.presetId === 'free' ? { ...activeItem, crop: NO_CROP } : activeItem,
+      previewDims.width,
+      previewDims.height,
       false
     );
     // `viewMode`: the single-view canvas is re-mounted when coming back from the grid ("Tekli Büyüt"), so it
     // must be redrawn even if the active photo itself did not change.
-  }, [activeItem, targetDimensions.width, targetDimensions.height, viewMode]);
+  }, [activeItem, previewDims.width, previewDims.height, viewMode]);
 
   const updateItemById = useCallback(
     (id: string, updater: (prev: CropItemState) => CropItemState) => {
@@ -851,6 +922,19 @@ export const CropModule: React.FC<CropModuleProps> = ({
         for (let i = 0; i < targets.length; i++) {
           setBusyMessage(`${label} (${i + 1}/${targets.length})...`);
           const base = { ...targets[i], ...patch(targets[i]) } as CropItemState;
+          if (base.presetId === 'free') {
+            updatedById.set(base.asset.id, {
+              ...base,
+              rotation90: 0,
+              fineAngle: 0,
+              zoom: 1,
+              panX: 0,
+              panY: 0,
+              crop: { ...NO_CROP },
+              smartBadge: 'Serbest Kırp',
+            });
+            continue;
+          }
           if (base.presetId === 'original') {
             updatedById.set(base.asset.id, {
               ...base,
@@ -1039,6 +1123,20 @@ export const CropModule: React.FC<CropModuleProps> = ({
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!activeItem) return;
     if ((e.target as HTMLElement).closest('button, input, select, textarea, a')) return;
+    if (activeItem.presetId === 'free') {
+      const edge = (e.target as HTMLElement).closest<HTMLElement>('[data-edge]')?.dataset.edge as
+        | 'l' | 't' | 'r' | 'b' | 'move' | undefined;
+      if (!edge) return;
+      e.currentTarget.setPointerCapture(e.pointerId);
+      freeDragRef.current = {
+        pointerId: e.pointerId,
+        edge,
+        startX: e.clientX,
+        startY: e.clientY,
+        start: { ...(activeItem.crop ?? NO_CROP) },
+      };
+      return;
+    }
     e.currentTarget.setPointerCapture(e.pointerId);
     dragStateRef.current = {
       pointerId: e.pointerId,
@@ -1050,6 +1148,29 @@ export const CropModule: React.FC<CropModuleProps> = ({
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const fd = freeDragRef.current;
+    if (fd && fd.pointerId === e.pointerId && activeItem) {
+      const box = previewCanvasRef.current?.getBoundingClientRect();
+      if (!box || box.width <= 0 || box.height <= 0) return;
+      const dx = (e.clientX - fd.startX) / box.width;
+      const dy = (e.clientY - fd.startY) / box.height;
+      const c = { ...fd.start };
+      const lim = (v: number, max: number) => Math.max(0, Math.min(max, v));
+      if (fd.edge === 'l') c.l = lim(fd.start.l + dx, 1 - FREE_MIN_PART - c.r);
+      if (fd.edge === 'r') c.r = lim(fd.start.r - dx, 1 - FREE_MIN_PART - c.l);
+      if (fd.edge === 't') c.t = lim(fd.start.t + dy, 1 - FREE_MIN_PART - c.b);
+      if (fd.edge === 'b') c.b = lim(fd.start.b - dy, 1 - FREE_MIN_PART - c.t);
+      if (fd.edge === 'move') {
+        const mx = Math.max(-fd.start.l, Math.min(fd.start.r, dx));
+        const my = Math.max(-fd.start.t, Math.min(fd.start.b, dy));
+        c.l = fd.start.l + mx;
+        c.r = fd.start.r - mx;
+        c.t = fd.start.t + my;
+        c.b = fd.start.b - my;
+      }
+      updateActiveItem((it) => ({ ...it, crop: c, smartBadge: 'Serbest Kırp' }));
+      return;
+    }
     const drag = dragStateRef.current;
     if (!drag || drag.pointerId !== e.pointerId || !activeItem) return;
     const canvas = previewCanvasRef.current;
@@ -1057,8 +1178,8 @@ export const CropModule: React.FC<CropModuleProps> = ({
     const rect = canvas.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
 
-    const dxLogical = (e.clientX - drag.startClientX) * (targetDimensions.width / rect.width);
-    const dyLogical = (e.clientY - drag.startClientY) * (targetDimensions.height / rect.height);
+    const dxLogical = (e.clientX - drag.startClientX) * (previewDims.width / rect.width);
+    const dyLogical = (e.clientY - drag.startClientY) * (previewDims.height / rect.height);
 
     updateActiveItem((it) => ({
       ...it,
@@ -1069,13 +1190,14 @@ export const CropModule: React.FC<CropModuleProps> = ({
   };
 
   const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (freeDragRef.current?.pointerId === e.pointerId) freeDragRef.current = null;
     if (dragStateRef.current?.pointerId === e.pointerId) {
       dragStateRef.current = null;
     }
   };
 
   const handleWheelZoom = (e: React.WheelEvent<HTMLDivElement>) => {
-    if (!activeItem) return;
+    if (!activeItem || activeItem.presetId === 'free') return;
     e.preventDefault();
     const delta = e.deltaY < 0 ? 0.08 : -0.08;
     updateActiveItem((it) => ({
@@ -1185,10 +1307,81 @@ export const CropModule: React.FC<CropModuleProps> = ({
     }
   };
 
+  /**
+   * For Netleştir: the same crop, but at the photo's real resolution when the format would stretch it. Stretched
+   * pixels are only a blurry guess; the AI makes a far better (and faster) job of enlarging the real ones. The
+   * post size travels along and the result is brought to it at the end.
+   */
+  const renderForEnhance = async (item: CropItemState): Promise<File> => {
+    const dims = getDimensionsForItem(item);
+    const { scale } = computeCoverGeometry(
+      item.asset.width,
+      item.asset.height,
+      dims.width,
+      dims.height,
+      item.rotation90,
+      item.fineAngle,
+      item.zoom
+    );
+    let offscreen: HTMLCanvasElement;
+    if (item.presetId !== 'free' && scale > 1.05) {
+      offscreen = document.createElement('canvas');
+      offscreen.width = Math.max(16, Math.round(dims.width / scale));
+      offscreen.height = Math.max(16, Math.round(dims.height / scale));
+      renderCropItemToCanvas(offscreen, item, dims.width, dims.height, true);
+    } else {
+      offscreen = renderFullResolutionOffscreen(item);
+    }
+    const file = await canvasToFile(offscreen, `${stripExtension(item.asset.name)}_${dims.width}x${dims.height}`, 'png', 96);
+    if (item.presetId !== 'free' && scale > 1.05) setTargetSize(file, dims.width, dims.height);
+    return file;
+  };
+
+  /** "Kırp" in Serbest Kırp: the photo becomes only the kept part (then any format can be chosen for it). */
+  const handleApplyFreeCrop = async () => {
+    const item = activeItem;
+    if (!item || item.presetId !== 'free') return;
+    setBusyMessage('Kırpılıyor...');
+    try {
+      const offscreen = renderFullResolutionOffscreen(item);
+      const named = await canvasToFile(offscreen, `${stripExtension(item.asset.name)}_kirpik`, 'png', 96);
+      const asset = await loadImageAsset(named);
+      const oldAsset = item.asset;
+      setItems((prev) =>
+        prev.map((it) =>
+          it.asset.id === oldAsset.id
+            ? {
+                ...it,
+                asset,
+                crop: { ...NO_CROP },
+                rotation90: 0,
+                fineAngle: 0,
+                zoom: 1,
+                panX: 0,
+                panY: 0,
+                brightness: 0, // already baked into the cropped pixels
+                contrast: 0,
+                saturation: 0,
+                smartBadge: `Kırpıldı (${asset.width}×${asset.height})`,
+              }
+            : it
+        )
+      );
+      setActiveId(asset.id);
+      oldAsset.dispose();
+    } finally {
+      setBusyMessage(null);
+    }
+  };
+
   const handleTransferActive = async (targetModule: ModuleId) => {
     if (!activeItem) return;
     setBusyMessage('Görsel diğer modüle aktarılıyor...');
     try {
+      if (targetModule === 'enhance') {
+        onTransferToModule(targetModule, await renderForEnhance(activeItem));
+        return;
+      }
       const offscreen = renderFullResolutionOffscreen(activeItem);
       const base = `${stripExtension(activeItem.asset.name)}_${targetDimensions.width}x${targetDimensions.height}`;
       const file = await canvasToFile(offscreen, base, 'png', 96);
@@ -1206,6 +1399,10 @@ export const CropModule: React.FC<CropModuleProps> = ({
       for (let i = 0; i < items.length; i++) {
         setBusyMessage(`Tüm fotoğraflar diğer modüle aktarılıyor (${i + 1}/${items.length})...`);
         const it = items[i];
+        if (targetModule === 'enhance') {
+          files.push(await renderForEnhance(it));
+          continue;
+        }
         const dims = getDimensionsForItem(it);
         const offscreen = renderFullResolutionOffscreen(it);
         const base = `${stripExtension(it.asset.name)}_${dims.width}x${dims.height}`;
@@ -1369,11 +1566,11 @@ export const CropModule: React.FC<CropModuleProps> = ({
             <div
               className="relative flex items-center justify-center max-w-full max-h-full cursor-grab active:cursor-grabbing touch-none shadow-2xl shadow-black/70 ring-1 ring-zinc-700/80"
               style={{
-                aspectRatio: `${targetDimensions.width} / ${targetDimensions.height}`,
+                aspectRatio: `${previewDims.width} / ${previewDims.height}`,
                 height:
-                  targetDimensions.height >= targetDimensions.width ? '100%' : 'auto',
+                  previewDims.height >= previewDims.width ? '100%' : 'auto',
                 width:
-                  targetDimensions.width > targetDimensions.height ? '100%' : 'auto',
+                  previewDims.width > previewDims.height ? '100%' : 'auto',
                 maxHeight: '100%',
                 maxWidth: '100%',
               }}
@@ -1388,6 +1585,44 @@ export const CropModule: React.FC<CropModuleProps> = ({
                 className="w-full h-full block object-contain pointer-events-none"
               />
 
+              {isFree && activeItem && (() => {
+                const c = activeItem.crop ?? NO_CROP;
+                const pct = (v: number) => `${(v * 100).toFixed(3)}%`;
+                const r = freeCropRect(activeItem);
+                const handle = 'absolute bg-white rounded-full shadow ring-1 ring-black/40';
+                return (
+                  <div className="absolute inset-0">
+                    {/* darkened cut-off parts */}
+                    <div className="absolute inset-x-0 top-0 bg-black/60 pointer-events-none" style={{ height: pct(c.t) }} />
+                    <div className="absolute inset-x-0 bottom-0 bg-black/60 pointer-events-none" style={{ height: pct(c.b) }} />
+                    <div className="absolute left-0 bg-black/60 pointer-events-none" style={{ top: pct(c.t), bottom: pct(c.b), width: pct(c.l) }} />
+                    <div className="absolute right-0 bg-black/60 pointer-events-none" style={{ top: pct(c.t), bottom: pct(c.b), width: pct(c.r) }} />
+                    <div
+                      data-edge="move"
+                      className="absolute border-2 border-white/90 cursor-move"
+                      style={{ left: pct(c.l), right: pct(c.r), top: pct(c.t), bottom: pct(c.b) }}
+                    >
+                      <div data-edge="t" className="absolute -top-3 left-4 right-4 h-6 cursor-ns-resize flex items-center justify-center"><div className={`${handle} w-10 h-1.5`} /></div>
+                      <div data-edge="b" className="absolute -bottom-3 left-4 right-4 h-6 cursor-ns-resize flex items-center justify-center"><div className={`${handle} w-10 h-1.5`} /></div>
+                      <div data-edge="l" className="absolute -left-3 top-4 bottom-4 w-6 cursor-ew-resize flex items-center justify-center"><div className={`${handle} w-1.5 h-10`} /></div>
+                      <div data-edge="r" className="absolute -right-3 top-4 bottom-4 w-6 cursor-ew-resize flex items-center justify-center"><div className={`${handle} w-1.5 h-10`} /></div>
+                      <div className="absolute top-1 left-1 px-1.5 py-0.5 rounded bg-black/70 text-[10px] text-zinc-200 pointer-events-none">
+                        {r.w}×{r.h}
+                      </div>
+                      {(c.l > 0 || c.t > 0 || c.r > 0 || c.b > 0) && (
+                        <button
+                          type="button"
+                          onClick={() => void handleApplyFreeCrop()}
+                          className="absolute top-1 right-1 px-2.5 py-1 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold shadow"
+                        >
+                          ✓ Kırp
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })()}
+
               {/* Pure DOM 3x3 Rule-of-Thirds Overlay (Never exported!) */}
               {showGrid && (
                 <div className="absolute inset-0 pointer-events-none">
@@ -1399,7 +1634,9 @@ export const CropModule: React.FC<CropModuleProps> = ({
               )}
 
               <div className="absolute bottom-2.5 left-1/2 -translate-x-1/2 px-2.5 py-1 rounded-full bg-zinc-950/80 backdrop-blur border border-zinc-800/90 text-[11px] text-zinc-300 pointer-events-none whitespace-nowrap">
-                Sürükle/tekerlek ile kadrajla • Ok tuşları hassas kaydırır (Shift = 10px) • R döndürür ({activeItem.zoom.toFixed(2)}x)
+                {isFree
+                  ? 'Kenarları sürükle • İçinden tutup kaydır • Bitince çerçevedeki "✓ Kırp"a bas'
+                  : <>Sürükle/tekerlek ile kadrajla • Ok tuşları hassas kaydırır (Shift = 10px) • R döndürür ({activeItem.zoom.toFixed(2)}x)</>}
               </div>
             </div>
           )}
