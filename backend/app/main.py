@@ -24,14 +24,14 @@ if __package__ in (None, ""):
     from app.enhancer import enhance_image_bytes  # type: ignore
     from app.image_io import HAS_HEIF, convert_image_bytes  # type: ignore
     from app.jobs import EnhanceCancelledError, job_registry  # type: ignore
-    from app.model_manager import HAS_ORT, onnx_manager  # type: ignore
+    from app.sr_engine import HAS_ORT, SR_MODEL, gpu_available, upscaler  # type: ignore
     from app.smart_crop import compute_smart_crop_bytes  # type: ignore
     from app.vision_ops import HAS_CV2  # type: ignore
 else:
-    from .enhancer import enhance_image_bytes, enhance_image_bytes_patient
+    from .enhancer import enhance_image_bytes
     from .image_io import HAS_HEIF, convert_image_bytes
     from .jobs import EnhanceCancelledError, job_registry
-    from .model_manager import HAS_ORT, onnx_manager
+    from .sr_engine import HAS_ORT, SR_MODEL, gpu_available, upscaler
     from .smart_crop import compute_smart_crop_bytes
     from .vision_ops import HAS_CV2
 
@@ -42,8 +42,6 @@ EXPOSED_HEADERS = [
     "X-Output-Height",
     "X-Faces-Protected",
     "X-Process-Ms",
-    "X-Artificial",
-    "X-Quality-Note",
 ]
 EXPOSED_HEADERS_CSV = ", ".join(EXPOSED_HEADERS)
 
@@ -65,38 +63,17 @@ def _parse_bool(val: object, default: bool = True) -> bool:
 
 def get_health_payload() -> dict:
     """Build `/api/health` diagnostic response."""
-    models = onnx_manager.list_loaded_or_available_models()
-    has_onnx_weights = any(m.endswith(".onnx") for m in models)
-    if HAS_ORT and has_onnx_weights:
-        engine = "onnx-tiled+opencv-hybrid" if HAS_CV2 else "onnx-tiled+numpy-hybrid"
-    elif HAS_CV2:
-        engine = "opencv-guided-pyramid-lanczos4"
-    else:
-        engine = "numpy-guided-pyramid-lanczos4"
-
+    models = sorted(p.name for p in SR_MODEL.parent.glob("*.onnx")) if SR_MODEL.parent.exists() else []
     return {
         "status": "ok",
-        "engine": engine,
+        "engine": "dat2+restoreformer" if HAS_ORT else "unavailable",
+        "gpu": bool(gpu_available()),
+        "last_device": upscaler.last_device,
+        "gpu_error": upscaler.gpu_error,
         "models_loaded": models,
         "heic_supported": HAS_HEIF,
         "offline_ready": True,
     }
-
-
-def _quality_headers(raw_bytes: bytes, res) -> dict[str, str]:
-    """Post-enhance 'does it look artificial?' check (mini-AI), sent as URL-encoded headers."""
-    try:
-        from urllib.parse import quote
-
-        from .auto_tune import quality_check
-        from .image_io import decode_image
-
-        qc = quality_check(decode_image(raw_bytes).rgb, decode_image(res.image_bytes).rgb)
-        note = " ".join(x for x in (getattr(res, "warning", ""), qc["note"]) if x)
-        return {"X-Artificial": "1" if qc["artificial"] else "0", "X-Quality-Note": quote(note)}
-    except Exception:
-        warn = getattr(res, "warning", "")
-        return {"X-Quality-Note": quote(warn)} if warn else {}
 
 
 def _build_enhance_headers(res) -> dict[str, str]:
@@ -173,25 +150,18 @@ if HAS_FASTAPI:
     async def api_health() -> dict:
         return get_health_payload()
 
-    @app.post("/api/analyze")
-    async def api_analyze(file: UploadFile = File(...)) -> dict:
-        from .auto_tune import suggest
+    @app.post("/api/presence")
+    async def api_presence_post(event: str = "beat", tab: str = "") -> dict:
+        from . import presence
 
-        raw = await file.read()
-        if not raw:
-            raise HTTPException(status_code=400, detail="Görsel dosyası boş.")
-        try:
-            return await asyncio.to_thread(suggest, raw)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        (presence.bye if event == "bye" else presence.beat)(tab)
+        return {"ok": True}
 
-    @app.post("/api/analyze-feedback")
-    async def api_analyze_feedback(request: Request) -> dict:
-        from .auto_tune import record_choice
+    @app.get("/api/presence")
+    async def api_presence_get() -> dict:
+        from . import presence
 
-        body = await request.json()
-        n = record_choice(body.get("features") or {}, body.get("suggested") or {}, body.get("chosen") or {})
-        return {"ok": True, "history": n}
+        return presence.snapshot()
 
     @app.post("/api/smart-crop")
     async def api_smart_crop(
@@ -218,6 +188,18 @@ if HAS_FASTAPI:
     async def api_enhance_progress(job_id: str = Query("")) -> dict:
         return job_registry.get((job_id or "").strip())
 
+    @app.post("/api/analyze")
+    async def api_analyze(file: UploadFile = File(...)) -> dict:
+        from .auto_tune import suggest
+
+        raw = await file.read()
+        if not raw:
+            raise HTTPException(status_code=400, detail="Görsel dosyası boş.")
+        try:
+            return await asyncio.to_thread(suggest, raw)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.post("/api/enhance-cancel")
     async def api_enhance_cancel(request: Request, job_id: str = Query("")) -> dict:
         target_id = await _extract_cancel_job_id_fastapi(request, query_job_id=job_id)
@@ -229,11 +211,11 @@ if HAS_FASTAPI:
     async def api_enhance(
         file: UploadFile = File(...),
         scale: int = Form(2),
-        mode: str = Form("natural"),
-        denoise: float = Form(0.35),
-        sharpen: float = Form(0.30),
-        naturalness: float = Form(0.75),
-        face_protect: bool = Form(True),
+        sharpen: float = Form(0.8),
+        face_strength: float = Form(0.8),
+        extra: str = Form("0"),
+        target_width: int = Form(0),
+        target_height: int = Form(0),
         output_format: str = Form("png"),
         jpeg_quality: int = Form(92),
         job_id: str = Form(""),
@@ -253,14 +235,13 @@ if HAS_FASTAPI:
             raise HTTPException(status_code=413, detail="Görsel boyutu çok büyük (maksimum 55 MB).")
         try:
             result = await asyncio.to_thread(
-                enhance_image_bytes_patient,
+                enhance_image_bytes,
                 raw_bytes=raw_bytes,
                 scale=scale,
-                mode=mode,
-                denoise=denoise,
                 sharpen=sharpen,
-                naturalness=naturalness,
-                face_protect=face_protect,
+                face_strength=face_strength,
+                extra=str(extra).strip().lower() in ("1", "true", "on", "yes"),
+                target_size=(target_width, target_height),
                 output_format=output_format,
                 jpeg_quality=jpeg_quality,
                 job_id=clean_job_id,
@@ -272,6 +253,8 @@ if HAS_FASTAPI:
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)[:300]) from exc
         except MemoryError as exc:
             raise HTTPException(
                 status_code=503,
@@ -281,7 +264,7 @@ if HAS_FASTAPI:
         return Response(
             content=result.image_bytes,
             media_type=result.media_type,
-            headers={**_build_enhance_headers(result), **(await asyncio.to_thread(_quality_headers, raw_bytes, result))},
+            headers=_build_enhance_headers(result),
         )
 
     @app.post("/api/convert-heic")
@@ -478,11 +461,11 @@ def create_aiohttp_app():
 
         try:
             scale = int(fields.get("scale", "2"))
-            mode = str(fields.get("mode", "natural"))
-            denoise = float(fields.get("denoise", "0.35"))
-            sharpen = float(fields.get("sharpen", "0.30"))
-            naturalness = float(fields.get("naturalness", "0.75"))
-            face_protect = _parse_bool(fields.get("face_protect"), default=True)
+            sharpen = float(fields.get("sharpen", "0.8"))
+            face_strength = float(fields.get("face_strength", "0.8"))
+            extra = str(fields.get("extra", "0"))
+            target_width = int(float(fields.get("target_width", "0") or 0))
+            target_height = int(float(fields.get("target_height", "0") or 0))
             output_format = str(fields.get("output_format", "png"))
             jpeg_quality = int(float(fields.get("jpeg_quality", "92")))
         except ValueError as exc:
@@ -492,14 +475,13 @@ def create_aiohttp_app():
 
         try:
             result = await asyncio.to_thread(
-                enhance_image_bytes_patient,
+                enhance_image_bytes,
                 raw_bytes=raw_bytes,
                 scale=scale,
-                mode=mode,
-                denoise=denoise,
                 sharpen=sharpen,
-                naturalness=naturalness,
-                face_protect=face_protect,
+                face_strength=face_strength,
+                extra=str(extra).strip().lower() in ("1", "true", "on", "yes"),
+                target_size=(target_width, target_height),
                 output_format=output_format,
                 jpeg_quality=jpeg_quality,
                 job_id=clean_job_id,
@@ -517,7 +499,7 @@ def create_aiohttp_app():
         return web.Response(
             body=result.image_bytes,
             content_type=result.media_type,
-            headers={**_build_enhance_headers(result), **(await asyncio.to_thread(_quality_headers, raw_bytes, result))},
+            headers=_build_enhance_headers(result),
         )
 
     async def handle_convert_heic(request: web.Request) -> web.Response:
@@ -580,15 +562,18 @@ def create_aiohttp_app():
         except ValueError as exc:
             return web.json_response({"detail": str(exc)}, status=400)
 
-    async def handle_analyze_feedback(request: web.Request) -> web.Response:
-        from .auto_tune import record_choice
-
-        body = await request.json()
-        n = record_choice(body.get("features") or {}, body.get("suggested") or {}, body.get("chosen") or {})
-        return web.json_response({"ok": True, "history": n})
-
     aio_app.router.add_post("/api/analyze", handle_analyze)
-    aio_app.router.add_post("/api/analyze-feedback", handle_analyze_feedback)
+
+    async def handle_presence(request: web.Request) -> web.Response:
+        from . import presence
+
+        if request.method == "POST":
+            tab = request.query.get("tab", "")
+            (presence.bye if request.query.get("event") == "bye" else presence.beat)(tab)
+            return web.json_response({"ok": True})
+        return web.json_response(presence.snapshot())
+
+    aio_app.router.add_route("*", "/api/presence", handle_presence)
     aio_app.router.add_post("/api/convert-heic", handle_convert_heic)
     aio_app.router.add_route("OPTIONS", "/{tail:.*}", handle_options)
     return aio_app
@@ -602,8 +587,17 @@ def run_server(host: str = "127.0.0.1", port: int = 8000) -> None:
     """Start local API server on `127.0.0.1:8000` using Uvicorn (if installed) or aiohttp.web."""
     if HAS_FASTAPI:
         try:
+            import logging
+
             import uvicorn  # type: ignore
 
+            class _QuietPolling(logging.Filter):
+                # the launcher asks /api/presence every 2 s and the page beats every 10 s: keep the window readable
+                def filter(self, record: logging.LogRecord) -> bool:
+                    msg = record.getMessage()
+                    return "/api/presence" not in msg and "/api/enhance-progress" not in msg
+
+            logging.getLogger("uvicorn.access").addFilter(_QuietPolling())
             uvicorn.run(app, host=host, port=port, log_level="info")
             return
         except ImportError:

@@ -3,6 +3,7 @@ node_modules/
 frontend/node_modules/
 .venv/
 backend/.venv/
+backend/.venv-linux/
 __pycache__/
 *.py[cod]
 
@@ -10,30 +11,22 @@ __pycache__/
 frontend/dist/
 dist/
 build/
+*.tsbuildinfo
 
-# AI model weights: small models (Real-ESRGAN 4.6 MB, YuNet 0.2 MB) ARE committed so the app works after clone.
-# GFPGAN is NOT redistributed: the app downloads the official TencentARC .pth and converts it locally.
-backend/models/gfpgan*.onnx
-backend/models/gfpgan*.onnx.data
+# AI model weights: the small detector and the 49 MB DAT2 upscaler (CC-BY-4.0) are committed.
+# The face model is built on the user's PC from the official RestoreFormer++ release.
+backend/models/restoreformer*
+backend/models/*.ckpt
 backend/models/*.tmp
-backend/models/*.pth
-backend/.gfpgan-convert/
 backend/models/.*.tmp
-
-# AI assistant working notes (local only)
-HANDOFF.md
-PLAN.md
-CLAUDE.md
-AGENTS.md
+backend/models/*.log
+backend/.face-convert/
 
 # OS / IDE
 .DS_Store
 Thumbs.db
 *.log
 .env
-# Local mini-AI learning history (per user)
-backend/data/
 
-# AI assistant config (local only)
-.agents/
-backend/models/*.log
+# Per-computer speed memory
+backend/.bilkod_speed.json

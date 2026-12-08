@@ -5,17 +5,16 @@ import {
   Download,
   ArrowRight,
   ZoomIn,
-  Info,
   CheckCircle2,
   ShieldAlert,
   RefreshCcw,
   RotateCcw,
   MoveHorizontal,
-  UserCheck,
   X,
   Square,
 } from 'lucide-react';
 import { ExportFormat, ModuleId, TransferredAsset } from '../types/studio';
+import { getTargetSize } from '../utils/transferHints';
 import {
   IMAGE_ACCEPT_ATTR,
   LoadedImageAsset,
@@ -26,51 +25,10 @@ import {
   stripExtension,
 } from '../utils/imageLoader';
 import { triggerBlobDownload } from '../utils/canvasExport';
-import { enhanceImageInBrowserFallback } from '../utils/browserEnhanceFallback';
 import JSZip from 'jszip';
 
-type EnhanceMode = 'natural' | 'portrait' | 'detail';
 type ZoomMode = 'fit' | '100' | '200';
 
-interface EnhancePresetConfig {
-  id: EnhanceMode;
-  label: string;
-  desc: string;
-  naturalness: number;
-  sharpen: number;
-  denoise: number;
-  faceProtect: boolean;
-}
-
-const ENHANCE_PRESETS: EnhancePresetConfig[] = [
-  {
-    id: 'natural',
-    label: 'Doğal Dokunuş',
-    desc: 'Real-ESRGAN netliği + doğal fotoğraf dokusu',
-    naturalness: 52,
-    sharpen: 45,
-    denoise: 25,
-    faceProtect: true,
-  },
-  {
-    id: 'portrait',
-    label: 'Portre & Yüz Koruma',
-    desc: 'Göz ve saçları netleştirir, cilt dokusunu doğal korur',
-    naturalness: 68,
-    sharpen: 36,
-    denoise: 30,
-    faceProtect: true,
-  },
-  {
-    id: 'detail',
-    label: 'Netlik & Detay',
-    desc: 'Manzara, mekan ve ürün çekimleri için maksimum Real-ESRGAN netliği',
-    naturalness: 25,
-    sharpen: 72,
-    denoise: 20,
-    faceProtect: false,
-  },
-];
 
 /** Outputs above this many pixels get a downscaled preview for "Sığdır" mode (GPU memory guard). */
 const LARGE_OUTPUT_PIXELS = 3_600_000;
@@ -98,46 +56,23 @@ interface EnhancedResultState {
   processMs: number;
   usedFallback: boolean;
   format: ExportFormat;
-  /** Mini-AI post-check: non-empty when the result may look artificial / over-sharpened. */
-  qualityNote: string;
 }
 
-/** Result of the "Otomatik Ayar" mini-AI analysis (POST /api/analyze). */
-interface AutoAnalysis {
-  features: Record<string, number>;
-  suggested: { naturalness: number; sharpen: number; denoise: number; mode: EnhanceMode };
-  settings: {
-    mode: EnhanceMode;
-    naturalness: number;
-    sharpen: number;
-    denoise: number;
-    face_protect: boolean;
-    scale: number;
-  };
-  learned_from: number;
-  summary: string;
-}
 
 type EnhanceQueueStatus = 'pending' | 'processing' | 'ready' | 'error';
 
 /** Enhance settings are stored PER PHOTO, so editing one photo never changes the others. */
 interface EnhanceSettings {
   scale: 1 | 2 | 4;
-  mode: EnhanceMode;
-  naturalness: number;
+  /** "Netlik gücü": 0 = plain upscale, 80 = full AI result, above = extra crispness */
   sharpen: number;
-  denoise: number;
-  faceProtect: boolean;
+  /** "Yüz belirginleştirme": 0 = off */
+  face: number;
+  /** "Ekstra AI": strengthen the AI detail and run the face model a second time (slower) */
+  extra: boolean;
 }
 
-const DEFAULT_SETTINGS: EnhanceSettings = {
-  scale: 2,
-  mode: 'natural',
-  naturalness: 52,
-  sharpen: 45,
-  denoise: 25,
-  faceProtect: true,
-};
+const DEFAULT_SETTINGS: EnhanceSettings = { scale: 2, sharpen: 80, face: 80, extra: false };
 
 interface EnhanceQueueItem {
   id: string;
@@ -152,6 +87,29 @@ interface EnhanceQueueItem {
   thumbUrl: string;
   /** Downscaled "fit" preview of the source for very large photos (null = use previewUrl). */
   srcFitUrl: string | null;
+  /** "Otomatik ayar": what the photo analysis proposed for THIS photo (null = not measured yet / failed) */
+  auto: AutoProposal | null;
+  /** The user changed this photo's settings by hand, so a late analysis result must not overwrite them */
+  touched: boolean;
+  /** Came from Kırp at its real resolution: the result is brought to this post size at the end */
+  targetSize: { width: number; height: number } | null;
+}
+
+interface AutoProposal {
+  settings: Pick<EnhanceSettings, 'scale' | 'sharpen' | 'face'>;
+  reason: string;
+  /** "already sharp and big" warning (empty when not needed) */
+  note: string;
+  /** rough seconds for the whole job per scale ("1" | "2" | "4") */
+  estimates: Record<string, number>;
+  /** false: no photo was measured on this computer yet, so no number is shown */
+  speedKnown: boolean;
+}
+
+function formatEstimate(sec: number): string {
+  if (sec < 60) return `~${Math.max(5, Math.round(sec / 5) * 5)} sn`;
+  const min = Math.round(sec / 60);
+  return `~${min} dk`;
 }
 
 type EnhanceOutcome = 'ready' | 'error' | 'canceled';
@@ -269,24 +227,76 @@ export const EnhanceModule: React.FC<EnhanceModuleProps> = ({
   const defaultsRef = useRef<EnhanceSettings>(defaults);
   defaultsRef.current = defaults;
   const settings = activeItem?.settings ?? defaults;
-  const { scale, mode, naturalness, sharpen, denoise, faceProtect } = settings;
+  const { scale, sharpen, face, extra } = settings;
 
-  // Manual changes affect the selected photo only (with an empty queue they set the default for new photos)
-  const updateSettings = (patch: Partial<EnhanceSettings>) => {
+  // Manual changes affect the selected photo only, or every photo when "Tüm fotoğraflara uygula" is on
+  const [applyToAll, setApplyToAll] = useState<boolean>(false);
+  const applyToAllRef = useRef(applyToAll);
+  applyToAllRef.current = applyToAll;
+  const updateSettings = (patch: Partial<EnhanceSettings>, byHand = true) => {
     const targetId = activeItem?.id;
-    if (!targetId) {
-      setDefaults((d) => ({ ...d, ...patch }));
-      return;
-    }
+    if (!targetId || applyToAll) setDefaults((d) => ({ ...d, ...patch }));
+    if (!targetId) return;
     setItems((prev) =>
-      prev.map((it) => (it.id === targetId ? { ...it, settings: { ...it.settings, ...patch } } : it))
+      prev.map((it) =>
+        applyToAll || it.id === targetId
+          ? { ...it, settings: { ...it.settings, ...patch }, touched: byHand }
+          : it
+      )
     );
   };
+  // Turning the toggle on immediately copies the selected photo's settings to all photos
+  const toggleApplyToAll = () => {
+    const next = !applyToAll;
+    setApplyToAll(next);
+    if (next && activeItem) {
+      const copy = activeItem.settings;
+      setDefaults(copy);
+      setItems((prev) => prev.map((it) => ({ ...it, settings: { ...copy } })));
+    }
+  };
   const setScale = (v: 1 | 2 | 4) => updateSettings({ scale: v });
-  const setNaturalness = (v: number) => updateSettings({ naturalness: v });
   const setSharpen = (v: number) => updateSettings({ sharpen: v });
-  const setDenoise = (v: number) => updateSettings({ denoise: v });
-  const setFaceProtect = (v: boolean) => updateSettings({ faceProtect: v });
+  const setFace = (v: number) => updateSettings({ face: v });
+  const setExtra = (v: boolean) => updateSettings({ extra: v });
+
+  // "Otomatik ayar": measure the photo once on upload and set ITS sliders (each photo separately). Skipped
+  // while "Tüm fotoğraflara uygula" is on, and never overwrites values the user already changed by hand.
+  const analyzeItem = useCallback(async (itemId: string, file: File) => {
+    try {
+      const fd = new FormData();
+      fd.append('file', file);
+      const res = await fetch('/api/analyze', { method: 'POST', body: fd });
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        settings: AutoProposal['settings'];
+        reason: string;
+        note?: string;
+        estimates?: Record<string, number>;
+        speed_known?: boolean;
+      };
+      const auto: AutoProposal = {
+        settings: data.settings,
+        reason: data.reason,
+        note: data.note ?? '',
+        estimates: data.estimates ?? {},
+        speedKnown: data.speed_known !== false,
+      };
+      setItems((prev) =>
+        prev.map((it) => {
+          if (it.id !== itemId) return it;
+          const apply = !it.touched && !applyToAllRef.current;
+          return { ...it, auto, settings: apply ? { ...it.settings, ...auto.settings } : it.settings };
+        })
+      );
+    } catch {
+      // analysis is optional: the photo keeps the current values
+    }
+  }, []);
+  const applyAuto = () => {
+    if (activeItem?.auto) updateSettings(activeItem.auto.settings, false);
+    else if (activeItem) void analyzeItem(activeItem.id, activeItem.asset.file);
+  };
 
 
   const [outputFormat, setOutputFormat] = useState<ExportFormat>('png');
@@ -364,6 +374,9 @@ export const EnhanceModule: React.FC<EnhanceModuleProps> = ({
           stageLabel: '',
           thumbUrl,
           srcFitUrl,
+          auto: null,
+          touched: false,
+          targetSize: getTargetSize(file),
         });
       } catch (err) {
         setLoadError(err instanceof Error ? err.message : 'Görsel yüklenemedi.');
@@ -371,10 +384,11 @@ export const EnhanceModule: React.FC<EnhanceModuleProps> = ({
     }
     if (loaded.length === 0) return;
     setItems((prev) => [...prev, ...loaded]);
+    for (const it of loaded) void analyzeItem(it.id, it.asset.file);
     setActiveId(loaded[0].id);
     setSplitPct(50);
     setZoomMode('fit');
-  }, []);
+  }, [analyzeItem]);
 
   useEffect(() => {
     if (!incomingAsset) return;
@@ -383,66 +397,17 @@ export const EnhanceModule: React.FC<EnhanceModuleProps> = ({
     void loadNewSourceFiles(files);
   }, [incomingAsset, onConsumeIncoming, loadNewSourceFiles]);
 
-  // ---- "Otomatik Ayar" mini-AI: analyse the active photo and set the sliders; learns from final choices ----
-  const autoAnalysisRef = useRef<Map<string, AutoAnalysis>>(new Map());
-  const [autoBusy, setAutoBusy] = useState<boolean>(false);
-  const [autoSummaries, setAutoSummaries] = useState<Record<string, string>>({});
-  const autoSummary = activeItem ? autoSummaries[activeItem.id] ?? '' : '';
-
-  const handleAutoTune = async () => {
-    if (!activeItem || autoBusy) return;
-    // Every photo in the queue is analysed separately and gets ITS OWN settings
-    const targets = itemsRef.current.slice();
-    const note = (id: string, text: string) => setAutoSummaries((m) => ({ ...m, [id]: text }));
-    setAutoBusy(true);
-    try {
-      for (const target of targets) {
-        note(target.id, 'Fotoğraf analiz ediliyor…');
-        try {
-          const fd = new FormData();
-          fd.append('file', target.asset.file);
-          const r = await fetch('/api/analyze', { method: 'POST', body: fd });
-          if (!r.ok) throw new Error(`HTTP ${r.status}`);
-          const a = (await r.json()) as AutoAnalysis;
-          autoAnalysisRef.current.set(target.id, a);
-          setItems((prev) =>
-            prev.map((it) =>
-              it.id === target.id
-                ? {
-                    ...it,
-                    settings: {
-                      ...it.settings,
-                      mode: a.settings.mode,
-                      naturalness: Math.round(a.settings.naturalness * 100),
-                      sharpen: Math.round(a.settings.sharpen * 100),
-                      denoise: Math.round(a.settings.denoise * 100),
-                      faceProtect: a.settings.face_protect,
-                    },
-                  }
-                : it
-            )
-          );
-          const scaleHint =
-            a.settings.scale !== target.settings.scale ? ` Önerilen ölçek: ${a.settings.scale}x.` : '';
-          note(target.id, `Otomatik ayarlandı: ${a.summary}.${scaleHint}`);
-        } catch {
-          note(target.id, 'Analiz yapılamadı (yapay zekâ servisi yanıt vermedi). Ayarlar değiştirilmedi.');
-        }
+  // Page reload / close: tell the AI service to stop, otherwise the old job keeps the engine busy and the next
+  // photo waits behind it.
+  useEffect(() => {
+    const stopAll = () => {
+      for (const handle of jobsRef.current.values()) {
+        navigator.sendBeacon(`/api/enhance-cancel?job_id=${encodeURIComponent(handle.jobId)}`);
       }
-    } finally {
-      setAutoBusy(false);
-    }
-  };
-
-  const applyPreset = (preset: EnhancePresetConfig) => {
-    updateSettings({
-      mode: preset.id,
-      naturalness: preset.naturalness,
-      sharpen: preset.sharpen,
-      denoise: preset.denoise,
-      faceProtect: preset.faceProtect,
-    });
-  };
+    };
+    window.addEventListener('pagehide', stopAll);
+    return () => window.removeEventListener('pagehide', stopAll);
+  }, []);
 
   const cancelItemJob = useCallback((itemId: string, reason: CancelReason) => {
     const handle = jobsRef.current.get(itemId);
@@ -475,7 +440,7 @@ export const EnhanceModule: React.FC<EnhanceModuleProps> = ({
     async (itemId: string): Promise<EnhanceOutcome> => {
       const target = itemsRef.current.find((it) => it.id === itemId);
       if (!target || jobsRef.current.has(itemId)) return 'canceled';
-      const { scale, mode, naturalness, sharpen, denoise, faceProtect } = target.settings;
+      const { scale, sharpen, face, extra } = target.settings;
 
       const controller = new AbortController();
       const handle: EnhanceJobHandle = { controller, jobId: newJobId(), cancelReason: null };
@@ -550,7 +515,6 @@ export const EnhanceModule: React.FC<EnhanceModuleProps> = ({
           facesProtected: number;
           processMs: number;
           usedFallback: boolean;
-          qualityNote: string;
         }
       ): Promise<boolean> => {
         const url = URL.createObjectURL(blob);
@@ -574,7 +538,6 @@ export const EnhanceModule: React.FC<EnhanceModuleProps> = ({
           processMs: meta.processMs,
           usedFallback: meta.usedFallback,
           format: outputFormat,
-          qualityNote: meta.qualityNote,
         };
         const existing = itemsRef.current.find((it) => it.id === itemId);
         if (!existing) {
@@ -604,11 +567,13 @@ export const EnhanceModule: React.FC<EnhanceModuleProps> = ({
         const fd = new FormData();
         fd.append('file', target.asset.file);
         fd.append('scale', String(scale));
-        fd.append('mode', mode);
-        fd.append('denoise', (denoise / 100).toFixed(2));
         fd.append('sharpen', (sharpen / 100).toFixed(2));
-        fd.append('naturalness', (naturalness / 100).toFixed(2));
-        fd.append('face_protect', String(faceProtect));
+        fd.append('face_strength', (face / 100).toFixed(2));
+        fd.append('extra', extra ? '1' : '0');
+        if (target.targetSize) {
+          fd.append('target_width', String(target.targetSize.width));
+          fd.append('target_height', String(target.targetSize.height));
+        }
         fd.append('output_format', outputFormat);
         fd.append('jpeg_quality', String(jpegQuality));
         fd.append('job_id', handle.jobId);
@@ -649,8 +614,12 @@ export const EnhanceModule: React.FC<EnhanceModuleProps> = ({
         let backendOnline = true;
 
         let serverFailures = 0;
+        let crashes = 0; // times the AI service went down WHILE working on this photo
+        let crashed = false;
         for (let attempt = 0; ; attempt++) {
+          const fetchStart = performance.now();
           try {
+            if (attempt > 0) sendBackendCancel(handle.jobId); // never leave the previous attempt running
             handle.jobId = newJobId();
             const r = await fetch('/api/enhance', {
               method: 'POST',
@@ -674,6 +643,14 @@ export const EnhanceModule: React.FC<EnhanceModuleProps> = ({
 
           backendOnline = await probeBackendOnline();
           if (!backendOnline) {
+            if (performance.now() - fetchStart > 15000) {
+              // it was already working on this photo and then went down: once can be bad luck, twice is the photo
+              crashes += 1;
+              if (crashes >= 2) {
+                crashed = true;
+                break;
+              }
+            }
             // AI service restarting / busy: WAIT for it (never fake a result with a browser upscale).
             patchItem(itemId, {
               stageLabel: 'Yapay zekâ servisi yanıt vermiyor, yeniden bağlanılıyor… (bekleniyor, iptal edebilirsiniz)',
@@ -706,6 +683,11 @@ export const EnhanceModule: React.FC<EnhanceModuleProps> = ({
         if (handle.cancelReason || controller.signal.aborted) {
           return markCanceled();
         }
+        if (crashed) {
+          return markError(
+            'Yapay zekâ servisi bu fotoğrafı işlerken iki kez kapandı (büyük ihtimalle bellek yetmedi). Diğer programları kapatıp "Tekrar Dene" deyin ya da daha küçük ölçek seçin.'
+          );
+        }
 
         if (response) {
           pushProgress(92, 'Sonuç alınıyor');
@@ -736,26 +718,12 @@ export const EnhanceModule: React.FC<EnhanceModuleProps> = ({
             facesProtected: Number(response.headers.get('X-Faces-Protected') || 0),
             processMs,
             usedFallback: false,
-            qualityNote: decodeURIComponent(response.headers.get('X-Quality-Note') || ''),
           });
-          // Mini-AI learning: remember what the user finally chose for this kind of photo.
-          const analysis = autoAnalysisRef.current.get(itemId);
-          if (ok && analysis) {
-            void fetch('/api/analyze-feedback', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                features: analysis.features,
-                suggested: analysis.suggested,
-                chosen: { naturalness: naturalness / 100, sharpen: sharpen / 100, denoise: denoise / 100 },
-              }),
-            }).catch(() => undefined);
-          }
           onRefreshHealth();
           return ok ? 'ready' : 'canceled';
         }
 
-        if (backendOnline && failure) {
+        if (failure) {
           // Python service is UP but failed: NEVER pass off a plain browser upscale as "AI done".
           const hint = scale === 4 ? ' 4x çok yüksek bellek kullanır; 2x ile deneyin.' : '';
           const code = failure.status ? ` (HTTP ${failure.status})` : '';
@@ -765,32 +733,7 @@ export const EnhanceModule: React.FC<EnhanceModuleProps> = ({
           );
         }
 
-        // Python service is truly offline -> clearly-labelled browser fallback engine.
-        pushProgress(Math.max(lastPct, 10), 'Python servisi kapalı — tarayıcı yedek motoru çalışıyor');
-        stopped = true; // stop polling/soft creep: fallback reports real progress
-        window.clearInterval(pollTimer);
-        const fb = await enhanceImageInBrowserFallback({
-          file: target.asset.file,
-          scale,
-          mode,
-          denoise: denoise / 100,
-          sharpen: sharpen / 100,
-          naturalness: naturalness / 100,
-          faceProtect,
-          outputFormat,
-          jpegQuality,
-          signal: controller.signal,
-          onProgress: (p) => pushProgress(p),
-        });
-        const ok = await commitResult(fb.blob, fb.width, fb.height, {
-          engineUsed: fb.engineUsed,
-          facesProtected: 0,
-          processMs: fb.processMs,
-          usedFallback: true,
-          qualityNote: '',
-        });
-        onRefreshHealth();
-        return ok ? 'ready' : 'canceled';
+        return markError('Yapay zekâ servisi bu fotoğrafı işleyemedi. "Tekrar Dene" ile yeniden başlatın.');
       } catch (err) {
         if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
           return handle.cancelReason === 'timeout'
@@ -867,7 +810,7 @@ export const EnhanceModule: React.FC<EnhanceModuleProps> = ({
         setSplitPct((prev) => Math.max(0, Math.min(100, prev + delta)));
       } else if ((e.key === 'r' || e.key === 'R') && sourceAsset) {
         e.preventDefault();
-        applyPreset(ENHANCE_PRESETS[0]);
+        updateSettings({ sharpen: DEFAULT_SETTINGS.sharpen, face: DEFAULT_SETTINGS.face, extra: DEFAULT_SETTINGS.extra });
       }
     };
     window.addEventListener('keydown', handleKeyDown);
@@ -989,11 +932,6 @@ export const EnhanceModule: React.FC<EnhanceModuleProps> = ({
                   <span className="hidden md:inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-300 border border-emerald-500/25 text-[11px] truncate">
                     <CheckCircle2 className="w-3 h-3 shrink-0" />
                     {result.engineUsed} ({result.processMs} ms)
-                  </span>
-                )}
-                {result && result.qualityNote && (
-                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-500/10 text-amber-300 border border-amber-500/25 text-[11px]">
-                    {result.qualityNote}
                   </span>
                 )}
               </>
@@ -1152,7 +1090,7 @@ export const EnhanceModule: React.FC<EnhanceModuleProps> = ({
             <ShieldAlert className="w-4 h-4 text-amber-400 shrink-0" />
             <span>
               Yerel Python AI servisi (`127.0.0.1:8000`) <strong>kapalı</strong> olduğu için bu fotoğraf{' '}
-              <strong>Tarayıcı İçi Yedek Motor</strong> ile işlendi (Real-ESRGAN değil). Gerçek yapay zekâ
+              <strong>Tarayıcı İçi Yedek Motor</strong> ile işlendi (yapay zekâ değil). Gerçek yapay zekâ
               sonucu için servisi başlatıp tekrar iyileştirin.
             </span>
           </div>
@@ -1324,13 +1262,13 @@ export const EnhanceModule: React.FC<EnhanceModuleProps> = ({
                   </div>
                   {activeItem.stageLabel.startsWith('Yüz onarım modeli ilk kez') && (
                     <div className="text-[11px] text-amber-200 bg-amber-500/10 border border-amber-500/30 rounded-lg px-3 py-2 mb-3 text-center max-w-sm">
-                      Yüz içeren ilk fotoğraf: yüz onarım modeli TencentARC'ın resmi sayfasından indirilip
+                      Yüz içeren ilk fotoğraf: yüz onarım modeli resmi sayfasından indirilip
                       bilgisayarınızda hazırlanıyor. Bu yalnızca bir kez olur ve 5-10 dakika sürebilir.
                       Lütfen pencereyi kapatmayın.
                     </div>
                   )}
                   <div className="text-[11px] text-zinc-400 mb-4 text-center max-w-xs">
-                    Real-ESRGAN işlemcide çalışır; diğer hazır fotoğraflara üstteki kuyruktan
+                    İşlem sürerken diğer hazır fotoğraflara üstteki kuyruktan
                     serbestçe bakabilirsiniz.
                   </div>
                   <div className="w-64 h-2 rounded-full bg-zinc-800 overflow-hidden mb-4">
@@ -1416,139 +1354,104 @@ export const EnhanceModule: React.FC<EnhanceModuleProps> = ({
           </div>
         </section>
 
-        {/* Mini-AI: automatic settings from photo analysis (learns from the user's final choices) */}
-        <section className="space-y-1.5 pt-2 border-t border-zinc-800/80">
-          <button
-            type="button"
-            onClick={() => void handleAutoTune()}
-            disabled={!activeItem || autoBusy}
-            className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-xl bg-gradient-to-r from-fuchsia-600/80 to-indigo-600/80 hover:from-fuchsia-500 hover:to-indigo-500 disabled:opacity-40 text-white text-xs font-semibold"
-          >
-            <Sparkles className="w-4 h-4" />
-            {autoBusy
-              ? 'Analiz ediliyor…'
-              : items.length > 1
-                ? `Otomatik Ayar (${items.length} fotoğraf ayrı ayrı)`
-                : 'Otomatik Ayar (AI analiz)'}
-          </button>
-          {autoSummary && <div className="text-[10px] text-zinc-400 leading-snug">{autoSummary}</div>}
-        </section>
-
-        {/* 2. Enhancement Mode Presets */}
-        <section className="space-y-2 pt-2 border-t border-zinc-800/80">
-          <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
-            2. İyileştirme Karakteri
-          </h3>
-          <div className="space-y-1.5">
-            {ENHANCE_PRESETS.map((p) => {
-              const active = mode === p.id;
-              return (
-                <button
-                  key={p.id}
-                  type="button"
-                  onClick={() => applyPreset(p)}
-                  className={`w-full p-2.5 rounded-xl border text-left transition ${
-                    active
-                      ? 'bg-indigo-600/20 border-indigo-500 text-zinc-100'
-                      : 'bg-zinc-950/70 border-zinc-800 text-zinc-300 hover:border-zinc-700'
-                  }`}
-                >
-                  <div className="text-xs font-semibold">{p.label}</div>
-                  <div className="text-[11px] text-zinc-400">{p.desc}</div>
-                </button>
-              );
-            })}
+        <label className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-zinc-950/80 border border-zinc-800 cursor-pointer">
+          <div>
+            <div className="text-xs font-medium text-zinc-200">Tüm fotoğraflara uygula</div>
+            <div className="text-[10px] text-zinc-400">
+              {applyToAll
+                ? 'Açık: sağdaki ayarlar bütün fotoğraflara geçer.'
+                : 'Kapalı: ayarlar yalnızca seçili fotoğrafa aittir.'}
+            </div>
           </div>
-        </section>
+          <input
+            type="checkbox"
+            checked={applyToAll}
+            onChange={toggleApplyToAll}
+            className="w-4 h-4 accent-indigo-500 shrink-0"
+          />
+        </label>
 
-        {/* 3. Naturalness & Detail Sliders */}
+        {/* 2. Two controls only */}
         <section className="space-y-3.5 pt-2 border-t border-zinc-800/80">
-          <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
-            3. Doğallık & İnce Ayarlar
-          </h3>
-
-          {/* Naturalness */}
-          <div className="space-y-1">
-            <div className="flex justify-between text-xs">
-              <span className="text-zinc-200 font-medium">Doğallık Koruma</span>
-              <span className="font-mono text-indigo-300">%{naturalness}</span>
-            </div>
-            <input
-              type="range"
-              min={0}
-              max={100}
-              value={naturalness}
-              onChange={(e) => setNaturalness(Number(e.target.value))}
-              onDoubleClick={() => setNaturalness(75)}
-              title="Çift tıklayarak sıfırla (%75)"
-              className="w-full"
-            />
-            <p className="text-[10px] text-zinc-500 flex items-center gap-1">
-              <Info className="w-3 h-3 shrink-0" />
-              Yüksek değerler yapay/plastik görünümü ve aşırı keskinliği engeller.
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">2. Yapay Zekâ</h3>
+            <button
+              type="button"
+              onClick={applyAuto}
+              disabled={!activeItem}
+              title="Bu fotoğrafın netliğini, bulanıklığını, gürültüsünü, boyutunu ve yüzünü ölçüp ayarları ona göre yapar"
+              className="text-[10px] px-2 py-1 rounded-md border border-indigo-500/60 text-indigo-200 hover:bg-indigo-600/20 disabled:opacity-40"
+            >
+              Otomatik ayarla
+            </button>
+          </div>
+          {activeItem?.auto && (
+            <p className="text-[10px] text-zinc-400 leading-snug">
+              {activeItem.auto.reason} Önerilen: {activeItem.auto.settings.scale}x · Netlik %
+              {activeItem.auto.settings.sharpen} · Yüz %{activeItem.auto.settings.face}
+              {activeItem.touched ? ' (elle değiştirdiniz)' : ''}
             </p>
-          </div>
-
-          {/* Sharpen / Deblur */}
-          <div className="space-y-1">
+          )}
+          {activeItem?.auto?.note && (
+            <p className="text-[10px] text-amber-300/90 leading-snug">{activeItem.auto.note}</p>
+          )}
+          {activeItem?.targetSize && (
+            <p className="text-[10px] text-emerald-300/90 leading-snug">
+              Kırp'tan gerçek çözünürlüğüyle geldi ({activeItem.asset.width}×{activeItem.asset.height}). Yapay zekâ
+              büyütür, sonuç en sonda {activeItem.targetSize.width}×{activeItem.targetSize.height} olur.
+            </p>
+          )}
+          {[
+            {
+              label: 'Netlik gücü',
+              value: sharpen,
+              set: setSharpen,
+              hint: '0: düz büyütme · 80: yapay zekâ netliği · 100: ekstra keskin',
+            },
+            {
+              label: 'Yüz belirginleştirme',
+              value: face,
+              set: setFace,
+              hint: '0: kapalı. Yüz yoksa bu ayar kullanılmaz.',
+            },
+          ].map(({ label, value, set, hint }) => (
+          <div key={label} className="space-y-1">
             <div className="flex justify-between text-xs">
-              <span className="text-zinc-300">Bulanıklık Azaltma / Netlik</span>
-              <span className="font-mono text-zinc-400">%{sharpen}</span>
+              <span className="text-zinc-200 font-medium">{label}</span>
+              <span className="font-mono text-indigo-300">%{value}</span>
             </div>
             <input
               type="range"
               min={0}
               max={100}
-              value={sharpen}
-              onChange={(e) => setSharpen(Number(e.target.value))}
-              onDoubleClick={() => setSharpen(30)}
-              title="Çift tıklayarak sıfırla (%30)"
-              className="w-full"
+              value={value}
+              onChange={(e) => set(Number(e.target.value))}
+              onDoubleClick={() => set(80)}
+              className="w-full accent-indigo-500"
             />
+            <p className="text-[10px] text-zinc-400">{hint}</p>
           </div>
-
-          {/* Denoise */}
-          <div className="space-y-1">
-            <div className="flex justify-between text-xs">
-              <span className="text-zinc-300">Gürültü Temizleme (Denoise)</span>
-              <span className="font-mono text-zinc-400">%{denoise}</span>
-            </div>
-            <input
-              type="range"
-              min={0}
-              max={100}
-              value={denoise}
-              onChange={(e) => setDenoise(Number(e.target.value))}
-              onDoubleClick={() => setDenoise(35)}
-              title="Çift tıklayarak sıfırla (%35)"
-              className="w-full"
-            />
-          </div>
-
-          <p className="text-[10px] text-zinc-500">
-            İpucu: R tuşu Doğal Dokunuş ön ayarına sıfırlar; karşılaştırma görseli açıkken ok tuşları Önce/Sonra çizgisini kaydırır (Shift = 10px).
-          </p>
-
-          {/* Face Protection Toggle */}
+          ))}
           <label className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-zinc-950/80 border border-zinc-800 cursor-pointer">
-            <div className="flex items-center gap-2">
-              <UserCheck className="w-4 h-4 text-emerald-400 shrink-0" />
-              <div>
-                <div className="text-xs font-medium text-zinc-200">
-                  Doğal Yüz & Cilt Koruma
-                </div>
-                <div className="text-[10px] text-zinc-400">
-                  Ten dokusunda sert kontur oluşmasını önler (bulanık yüzler her modda GFPGAN ile netleşir)
-                </div>
+            <div>
+              <div className="text-xs font-medium text-zinc-200">Ekstra AI</div>
+              <div className="text-[10px] text-zinc-400">
+                {extra
+                  ? 'Açık: yapay zekânın bulduğu detay (saç, kaş, kirpik) daha da güçlenir, yüz modeli 2 kez çalışır. Biraz daha uzun sürer.'
+                  : 'Kapalı: normal netlik ve yüz düzeltme.'}
               </div>
             </div>
             <input
               type="checkbox"
-              checked={faceProtect}
-              onChange={(e) => setFaceProtect(e.target.checked)}
-              className="w-4 h-4 accent-indigo-500 rounded cursor-pointer"
+              checked={extra}
+              onChange={(e) => setExtra(e.target.checked)}
+              className="w-4 h-4 accent-indigo-500 shrink-0"
             />
           </label>
+          <p className="text-[10px] text-zinc-500 leading-snug">
+            Ekran kartı varsa o kullanılır, yoksa işlemci. İşlemcide büyük fotoğraflar dakikalarca sürebilir;
+            kalan süre işlem ekranında yazar.
+          </p>
         </section>
 
         {/* 4. Run & Export */}
@@ -1608,6 +1511,16 @@ export const EnhanceModule: React.FC<EnhanceModuleProps> = ({
               ? 'Yeni Ayarlarla Tekrar İyileştir'
               : 'Kaliteyi Artır'}
           </button>
+          {activeItem && !anyProcessing && activeItem.auto?.estimates?.[String(activeItem.settings.scale)] !== undefined && (
+            <p className="text-[10px] text-zinc-400 text-center -mt-1">
+              Tahmini süre:{' '}
+              {activeItem.settings.sharpen <= 0
+                ? 'birkaç saniye'
+                : !activeItem.auto.speedKnown
+                ? 'İlk fotoğraf, süre ölçülüyor'
+                : formatEstimate(activeItem.auto.estimates[String(activeItem.settings.scale)])}
+            </p>
+          )}
 
           {items.length > 1 && (
             <button

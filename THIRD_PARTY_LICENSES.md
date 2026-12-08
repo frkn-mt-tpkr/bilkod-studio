@@ -1,9 +1,32 @@
 # Üçüncü Taraf Lisansları
 
+Bu deponun kendi kodu MIT lisanslıdır (bkz. [LICENSE](LICENSE)). Aşağıdaki bileşenler kendi lisanslarıyla gelir.
+
+## Modeller
+
 | Bileşen | Lisans | Lisans metni |
 |---|---|---|
-| Real-ESRGAN (`realesr-general-x4v3.onnx`) | BSD-3-Clause, © 2021 Xintao Wang | [licenses/Real-ESRGAN_LICENSE.txt](licenses/Real-ESRGAN_LICENSE.txt) |
-| YuNet (`face_detection_yunet_2023mar.onnx`) | MIT, © 2020 Shiqi Yu | [licenses/YuNet_OpenCV-Zoo_LICENSE.txt](licenses/YuNet_OpenCV-Zoo_LICENSE.txt) |
-| GFPGAN v1.4 (depoda yok; uygulama [TencentARC resmi sürümünden](https://github.com/TencentARC/GFPGAN/releases/tag/v1.3.4) indirip bilgisayarda ONNX'e çevirir) | Apache-2.0, © 2021 Tencent; **yalnızca araştırma ve değerlendirme amaçlı.** Dönüştürme için kullanılan mimari kodu: `backend/tools/gfpgan_arch.py` (Apache-2.0) | [licenses/GFPGAN_LICENSE.txt](licenses/GFPGAN_LICENSE.txt) |
+| 4xRealWebPhoto v4 DAT-2 (`backend/models/4xRealWebPhoto_v4_dat2.onnx`, depoda). Resmi dosya `4xRealWebPhoto_v4_fp32_opset17.onnx`; yalnızca adı değiştirildi, içeriği aynı (SHA-256 `a9a3a909…596589e`). | **CC BY 4.0**, © Philip Hofmann, https://huggingface.co/Phips/4xRealWebPhoto_v4_dat2 | https://creativecommons.org/licenses/by/4.0/ |
+| DAT mimarisi ve DAT_2_x4 ön eğitimi | Apache-2.0, https://github.com/zhengchen1999/DAT | [licenses/DAT_LICENSE.txt](licenses/DAT_LICENSE.txt) |
+| RestoreFormer++ (kod ve ağırlıklar). Ağırlıklar depoda yok; kullanıcının bilgisayarında resmi sürümden indirilip ONNX'e çevrilir. `backend/tools/restoreformer_arch.py` resmi koddan alınmıştır, yalnızca başlık eklendi. | Apache-2.0, https://github.com/wzhouxiff/RestoreFormerPlusPlus | [licenses/RestoreFormerPlusPlus_LICENSE.txt](licenses/RestoreFormerPlusPlus_LICENSE.txt) |
+| FFHQ veri seti (RestoreFormer++ bununla eğitilmiştir; veri seti depoda yok) | CC BY-NC-SA 4.0, NVIDIA, https://github.com/NVlabs/ffhq-dataset | https://creativecommons.org/licenses/by-nc-sa/4.0/ |
+| YuNet (`backend/models/face_detection_yunet_2023mar.onnx`, depoda, resmi dosyayla aynı) | MIT, © 2020 Shiqi Yu, https://github.com/opencv/opencv_zoo | [licenses/YuNet_OpenCV-Zoo_LICENSE.txt](licenses/YuNet_OpenCV-Zoo_LICENSE.txt) |
 
-Python ve npm paketleri kendi lisanslarıyla kurulum sırasında gelir.
+## Kurulumda indirilen paketler (depoda yok)
+
+| Paket | Lisans |
+|---|---|
+| onnxruntime, onnxruntime-directml, onnxruntime-gpu | MIT (DirectML.dll: Microsoft DirectML lisansı) |
+| NVIDIA CUDA / cuDNN paketleri (yalnızca Linux + NVIDIA) | NVIDIA yazılım lisansı, PyPI'dan kullanıcıya kurulur |
+| PyTorch (CPU, yüz modelini bir kez çevirmek için) | BSD-3-Clause |
+| FastAPI, Pydantic | MIT |
+| Uvicorn, Starlette, NumPy | BSD-3-Clause |
+| python-multipart, OpenCV (opencv-python-headless) | Apache-2.0 |
+| Pillow | MIT-CMU |
+| pillow-heif | Kaynak BSD-3-Clause; hazır paketler içindeki libheif / libde265 (LGPL-3) ve x265 (GPL-2) nedeniyle GPL-2 |
+| React, React DOM, heic2any, smartcrop, Vite, Tailwind CSS, PostCSS, Autoprefixer | MIT (heic2any içinde libheif, LGPL-3) |
+| JSZip | MIT veya GPL-3.0 (MIT seçildi) |
+| lucide-react (ikonlar) | ISC |
+| TypeScript | Apache-2.0 |
+
+Uygulama hazır bir yazı tipi içermez; yazı tipleri kullanıcının kendi yüklediği dosyalardır.

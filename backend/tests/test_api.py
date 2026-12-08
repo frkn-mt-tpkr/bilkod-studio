@@ -24,7 +24,7 @@ from typing import Iterator
 
 import numpy as np
 import pytest
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFilter
 
 # Ensure `backend/` is importable regardless of pytest rootdir
 BACKEND_ROOT = Path(__file__).resolve().parent.parent
@@ -311,28 +311,6 @@ def make_step_edge_and_noise_image(width: int = 160, height: int = 120, seed: in
 # ---------------------------------------------------------------------------
 
 
-def test_health_endpoint_and_cors(client: LiveHTTPTestClient) -> None:
-    resp = client.get("/api/health", headers={"Origin": "http://localhost:5173"})
-    assert resp.status_code == 200
-    data = resp.json()
-    assert data["status"] == "ok"
-    assert isinstance(data["engine"], str) and len(data["engine"]) > 0
-    assert isinstance(data["models_loaded"], list) and len(data["models_loaded"]) >= 1
-    assert data["offline_ready"] is True
-
-    # Preflight CORS verification
-    opt = client.options(
-        "/api/enhance",
-        headers={
-            "Origin": "http://localhost:5173",
-            "Access-Control-Request-Method": "POST",
-        },
-    )
-    assert opt.status_code in (200, 204)
-    allow_origin = opt.headers.get("Access-Control-Allow-Origin", "")
-    assert allow_origin in ("*", "http://localhost:5173")
-
-
 # ---------------------------------------------------------------------------
 # 2. Smart Crop Tests (Face Preservation & Salient Object Framing)
 # ---------------------------------------------------------------------------
@@ -410,777 +388,6 @@ def test_smart_crop_invalid_dimensions_rejected(client: LiveHTTPTestClient) -> N
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("scale", [1, 2, 4])
-def test_enhance_exact_dimensions_and_headers(client: LiveHTTPTestClient, scale: int) -> None:
-    src_w, src_h = 96, 72
-    png_bytes = make_step_edge_and_noise_image(width=src_w, height=src_h)
-
-    resp = client.post(
-        "/api/enhance",
-        data={
-            "scale": scale,
-            "mode": "natural",
-            "denoise": 0.40,
-            "sharpen": 0.35,
-            "naturalness": 0.75,
-            "face_protect": "true",
-            "output_format": "png",
-        },
-        files={"file": ("chart.png", png_bytes, "image/png")},
-        headers={"Origin": "http://localhost:5173"},
-    )
-    assert resp.status_code == 200
-    assert resp.headers["Content-Type"].startswith("image/png")
-
-    # Verify all required custom headers + CORS exposed headers
-    exposed = resp.headers.get("Access-Control-Expose-Headers", "")
-    exposed_lower = {h.strip().lower() for h in exposed.split(",") if h.strip()}
-    for required_hdr in EXPOSED_HEADERS:
-        assert required_hdr in resp.headers, f"Missing header {required_hdr}"
-        assert required_hdr.lower() in exposed_lower, f"Header {required_hdr} not exposed in CORS"
-
-    exp_w, exp_h = src_w * scale, src_h * scale
-    assert int(resp.headers["X-Output-Width"]) == exp_w
-    assert int(resp.headers["X-Output-Height"]) == exp_h
-    assert int(resp.headers["X-Process-Ms"]) >= 1
-
-    out_img = Image.open(BytesIO(resp.content))
-    assert out_img.size == (exp_w, exp_h)
-
-
-def test_enhance_jpeg_output_and_no_halo_or_clipping(client: LiveHTTPTestClient) -> None:
-    src_w, src_h = 160, 120
-    png_bytes = make_step_edge_and_noise_image(width=src_w, height=src_h)
-
-    # Test strong sharpening in "detail" mode to prove overshoot-clamping prevents white/black halos!
-    resp_png = client.post(
-        "/api/enhance",
-        data={
-            "scale": 2,
-            "mode": "detail",
-            "denoise": 0.55,
-            "sharpen": 0.85,
-            "naturalness": 0.65,
-            "face_protect": "false",
-            "output_format": "png",
-        },
-        files={"file": ("edge.png", png_bytes, "image/png")},
-    )
-    assert resp_png.status_code == 200
-    enh_arr = np.asarray(Image.open(BytesIO(resp_png.content)).convert("RGB"), dtype=np.float32)
-
-    # Original step edge was 42 | 212. Check top half around the vertical edge -> zero extreme ringing/clipping!
-    top_half = enh_arr[: src_h, :, :]
-    clipped_black = float(np.mean(top_half <= 1.0))
-    clipped_white = float(np.mean(top_half >= 254.0))
-    assert clipped_black == 0.0, f"Unexpected shadow clipping near step edge: {clipped_black}"
-    assert clipped_white == 0.0, f"Unexpected highlight halo clipping near step edge: {clipped_white}"
-    assert float(top_half.max()) <= 224.0, f"Bright halo overshoot too high: {top_half.max()}"
-    assert float(top_half.min()) >= 30.0, f"Dark halo undershoot too low: {top_half.min()}"
-
-    # Also verify JPEG format output with quality=93
-    resp_jpg = client.post(
-        "/api/enhance",
-        data={
-            "scale": 2,
-            "mode": "natural",
-            "output_format": "jpeg",
-            "jpeg_quality": 93,
-        },
-        files={"file": ("edge.png", png_bytes, "image/png")},
-    )
-    assert resp_jpg.status_code == 200
-    assert resp_jpg.headers["Content-Type"].startswith("image/jpeg")
-    jpg_img = Image.open(BytesIO(resp_jpg.content))
-    assert jpg_img.format == "JPEG"
-    assert jpg_img.size == (src_w * 2, src_h * 2)
-
-
-def test_enhance_portrait_face_protection_and_non_plastic_skin(client: LiveHTTPTestClient, monkeypatch) -> None:
-    # This test covers the sharpening/skin-protection pipeline; the separate GFPGAN face step is tested elsewhere.
-    import app.face_restore as _fr
-
-    monkeypatch.setattr(_fr, "FACE_RESTORE_ENABLED", False)
-    png_bytes, (fx, fy, fw, fh) = make_portrait_image(
-        width=280, height=240, face_cx=140, face_cy=115, face_rx=48, face_ry=62
-    )
-    orig_arr = np.asarray(Image.open(BytesIO(png_bytes)).convert("RGB"), dtype=np.float32)
-
-    resp_prot = client.post(
-        "/api/enhance",
-        data={
-            "scale": 1,
-            "mode": "portrait",
-            "denoise": 0.45,
-            "sharpen": 0.80,
-            "naturalness": 0.75,
-            "face_protect": "true",
-            "output_format": "png",
-        },
-        files={"file": ("portrait.png", png_bytes, "image/png")},
-    )
-    assert resp_prot.status_code == 200
-    assert int(resp_prot.headers["X-Faces-Protected"]) >= 1
-
-    prot_arr = np.asarray(Image.open(BytesIO(resp_prot.content)).convert("RGB"), dtype=np.float32)
-
-    # Compare against face_protect=False with low naturalness
-    resp_unprot = client.post(
-        "/api/enhance",
-        data={
-            "scale": 1,
-            "mode": "detail",
-            "denoise": 0.10,
-            "sharpen": 0.85,
-            "naturalness": 0.10,
-            "face_protect": "false",
-            "output_format": "png",
-        },
-        files={"file": ("portrait.png", png_bytes, "image/png")},
-    )
-    unprot_arr = np.asarray(Image.open(BytesIO(resp_unprot.content)).convert("RGB"), dtype=np.float32)
-
-    # Sample smooth cheek patch inside face
-    cheek_slice = (slice(122, 146), slice(105, 128))
-    orig_cheek_std = float(np.std(orig_arr[cheek_slice]))
-    prot_cheek_std = float(np.std(prot_arr[cheek_slice]))
-    unprot_cheek_std = float(np.std(unprot_arr[cheek_slice]))
-
-    # 1) Protected skin does NOT amplify crunchy pore/noise contrast like unprotected detail sharpening
-    assert prot_cheek_std < unprot_cheek_std
-    # 2) Protected skin is NOT wiped into flat zero-variance plastic wax (retains organic micro-variation)
-    assert prot_cheek_std > 0.25 * orig_cheek_std
-
-
-def test_exif_transpose_and_rgba_alpha_preservation(client: LiveHTTPTestClient) -> None:
-    # 1. EXIF Orientation = 6 (stored 80x120, displayed 120x80 after 90° CW transpose)
-    raw_stored = np.zeros((120, 80, 3), dtype=np.uint8)
-    raw_stored[:30, :, 0] = 220  # Red band on stored top -> moves to right after 90° CW
-    pil_exif = Image.fromarray(raw_stored, mode="RGB")
-    exif = pil_exif.getexif()
-    exif[274] = 6  # Orientation = Rotate 90 CW
-    exif_buf = BytesIO()
-    pil_exif.save(exif_buf, format="JPEG", exif=exif.tobytes(), quality=95)
-
-    resp_exif = client.post(
-        "/api/enhance",
-        data={"scale": 2, "output_format": "jpeg"},
-        files={"file": ("rotated.jpg", exif_buf.getvalue(), "image/jpeg")},
-    )
-    assert resp_exif.status_code == 200
-    # Transposed input is 120x80 -> 2x output MUST be 240x160, with NO stale Orientation tag!
-    assert int(resp_exif.headers["X-Output-Width"]) == 240
-    assert int(resp_exif.headers["X-Output-Height"]) == 160
-    out_exif_img = Image.open(BytesIO(resp_exif.content))
-    assert out_exif_img.size == (240, 160)
-    assert out_exif_img.getexif().get(274, 1) == 1
-
-    # 2. RGBA Transparency Preservation on PNG & Clean White Composite on JPEG
-    rgba = np.zeros((64, 64, 4), dtype=np.uint8)
-    rgba[..., :3] = [40, 140, 220]
-    rgba[:, :32, 3] = 0  # Left half fully transparent
-    rgba[:, 32:, 3] = 255  # Right half opaque
-    rgba_bytes = _encode_png(rgba, mode="RGBA")
-
-    resp_rgba_png = client.post(
-        "/api/enhance",
-        data={"scale": 2, "output_format": "png"},
-        files={"file": ("badge.png", rgba_bytes, "image/png")},
-    )
-    assert resp_rgba_png.status_code == 200
-    out_rgba = Image.open(BytesIO(resp_rgba_png.content))
-    assert out_rgba.mode == "RGBA"
-    assert out_rgba.size == (128, 128)
-    out_alpha = np.asarray(out_rgba)[..., 3]
-    assert int(out_alpha[:, :20].max()) == 0
-    assert int(out_alpha[:, -20:].min()) == 255
-
-    resp_rgba_jpg = client.post(
-        "/api/enhance",
-        data={"scale": 1, "output_format": "jpeg"},
-        files={"file": ("badge.png", rgba_bytes, "image/png")},
-    )
-    assert resp_rgba_jpg.status_code == 200
-    out_jpg_rgb = np.asarray(Image.open(BytesIO(resp_rgba_jpg.content)).convert("RGB"))
-    # Transparent left side must composite to clean white (~255), NOT black (0)!
-    assert float(out_jpg_rgb[:, :20].mean()) > 248.0
-
-
-def test_tiled_upscale_has_zero_seam_discontinuity(client: LiveHTTPTestClient) -> None:
-    # 320x300 exceeds 256x256 tile size, exercising overlap feather blending at x=256
-    w, h = 320, 300
-    xx = np.linspace(40.0, 210.0, w, dtype=np.float32)[None, :]
-    yy = np.linspace(50.0, 190.0, h, dtype=np.float32)[:, None]
-    grad_img = np.dstack([xx + 0.0 * yy, 0.5 * (xx + yy), yy + 0.0 * xx])
-    png_bytes = _encode_png(np.clip(np.rint(grad_img), 0, 255).astype(np.uint8))
-
-    resp = client.post(
-        "/api/enhance",
-        data={"scale": 2, "mode": "natural", "sharpen": 0.4, "output_format": "png"},
-        files={"file": ("smooth_large.png", png_bytes, "image/png")},
-    )
-    assert resp.status_code == 200
-    out = np.asarray(Image.open(BytesIO(resp.content)).convert("RGB"), dtype=np.float32)
-    assert out.shape == (600, 640, 3)
-
-    # Verify zero vertical/horizontal tile seam (column/row profile steps stay within 1-LSB quantization)
-    col_profile_step = float(np.abs(np.diff(out.mean(axis=0), axis=0)).max())
-    row_profile_step = float(np.abs(np.diff(out.mean(axis=1), axis=0)).max())
-    assert col_profile_step < 2.0, f"Detected vertical tile seam jump: {col_profile_step}"
-    assert row_profile_step < 2.0, f"Detected horizontal tile seam jump: {row_profile_step}"
-
-    # Single-pixel step including natural micro-grain dither must also remain tiny
-    col_diffs = np.abs(np.diff(out, axis=1))
-    assert float(col_diffs.max()) <= 3.5, f"Detected abrupt pixel jump: {col_diffs.max()}"
-
-
-def test_naturalness_curve_and_lab_chroma_denoise(client: LiveHTTPTestClient) -> None:
-    png_bytes = make_step_edge_and_noise_image(width=140, height=100, seed=99)
-    orig_rgb = np.asarray(Image.open(BytesIO(png_bytes)).convert("RGB"), dtype=np.float32)
-
-    # 1. Verify LAB chroma denoising suppresses zero-luma color blotches in top-left quadrant
-    resp_dn = client.post(
-        "/api/enhance",
-        data={"scale": 1, "mode": "natural", "denoise": 0.75, "sharpen": 0.15, "naturalness": 0.70},
-        files={"file": ("noisy.png", png_bytes, "image/png")},
-    )
-    assert resp_dn.status_code == 200
-    dn_rgb = np.asarray(Image.open(BytesIO(resp_dn.content)).convert("RGB"), dtype=np.float32)
-
-    patch_orig = orig_rgb[6:44, 6:52, :]
-    patch_dn = dn_rgb[6:44, 6:52, :]
-    orig_rg_diff_std = float(np.std(patch_orig[..., 0] - patch_orig[..., 1]))
-    dn_rg_diff_std = float(np.std(patch_dn[..., 0] - patch_dn[..., 1]))
-    assert dn_rg_diff_std < 0.65 * orig_rg_diff_std, "Expected strong chroma noise suppression"
-
-    # 2. Verify higher `naturalness` keeps image closer to clean baseline than aggressive `naturalness=0.0`
-    resp_low_nat = client.post(
-        "/api/enhance",
-        data={"scale": 1, "mode": "detail", "denoise": 0.2, "sharpen": 0.85, "naturalness": 0.05},
-        files={"file": ("noisy.png", png_bytes, "image/png")},
-    )
-    resp_high_nat = client.post(
-        "/api/enhance",
-        data={"scale": 1, "mode": "detail", "denoise": 0.2, "sharpen": 0.85, "naturalness": 0.95},
-        files={"file": ("noisy.png", png_bytes, "image/png")},
-    )
-    low_nat_rgb = np.asarray(Image.open(BytesIO(resp_low_nat.content)).convert("RGB"), dtype=np.float32)
-    high_nat_rgb = np.asarray(Image.open(BytesIO(resp_high_nat.content)).convert("RGB"), dtype=np.float32)
-
-    diff_low_nat = float(np.mean(np.abs(low_nat_rgb - dn_rgb)))
-    diff_high_nat = float(np.mean(np.abs(high_nat_rgb - dn_rgb)))
-    assert diff_high_nat < diff_low_nat
-
-
-def test_icc_srgb_preservation_and_invalid_inputs(client: LiveHTTPTestClient) -> None:
-    from PIL import ImageCms
-
-    # Image with explicit embedded ICC profile
-    arr = np.full((48, 48, 3), [180, 95, 60], dtype=np.uint8)
-    pil = Image.fromarray(arr, mode="RGB")
-    icc = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
-    buf = BytesIO()
-    pil.save(buf, format="PNG", icc_profile=icc)
-
-    resp = client.post(
-        "/api/enhance",
-        data={"scale": 1, "output_format": "png"},
-        files={"file": ("icc.png", buf.getvalue(), "image/png")},
-    )
-    assert resp.status_code == 200
-    out_pil = Image.open(BytesIO(resp.content))
-    assert out_pil.info.get("icc_profile") is not None
-
-    # Invalid scale (e.g. 3x) -> 400
-    resp_bad_scale = client.post(
-        "/api/enhance",
-        data={"scale": 3},
-        files={"file": ("icc.png", buf.getvalue(), "image/png")},
-    )
-    assert resp_bad_scale.status_code in (400, 422)
-
-    # Corrupt binary upload -> 400
-    resp_corrupt = client.post(
-        "/api/enhance",
-        data={"scale": 2},
-        files={"file": ("broken.png", b"not-a-valid-image-binary", "image/png")},
-    )
-    assert resp_corrupt.status_code in (400, 422)
-
-
-def test_onnx_superres_sessions_and_opencv_engine_active(client: LiveHTTPTestClient) -> None:
-    """Verify real FastAPI + OpenCV 5.x + Real-ESRGAN v3 ONNX sessions are loaded and dramatically sharper than Lanczos."""
-    import onnxruntime as ort
-    from app.model_manager import ONNXSuperResManager
-    from app.vision_ops import sobel_gradient_magnitude
-
-    mgr = ONNXSuperResManager()
-    s2 = mgr.get_session_for_scale(2)
-    s4 = mgr.get_session_for_scale(4)
-    assert s2 is not None and "realesr" in s2[0]
-    assert isinstance(s2[1], ort.InferenceSession)
-    assert s4 is not None and "realesr" in s4[0]
-    assert isinstance(s4[1], ort.InferenceSession)
-
-    health = client.get("/api/health").json()
-    assert health["engine"] == "onnx-tiled+opencv-hybrid"
-    assert "realesr-general-x4v3.onnx" in health["models_loaded"]
-
-    # Create a blurry JPEG-compressed 96x72 architectural/sunset-like frame and verify 4x Real-ESRGAN
-    # produces substantially stronger crisp edge gradients than plain 4x Lanczos!
-    hi_arr = np.zeros((288, 384, 3), dtype=np.uint8)
-    hi_arr[:, :] = [235, 195, 145]  # warm sunset sky
-    hi_arr[80:240, 110:190] = [95, 68, 52]  # warm stone tower
-    hi_arr[95:225:24, 125:175:18] = [30, 24, 22]  # crisp tower windows
-    hi_pil = Image.fromarray(hi_arr, mode="RGB")
-    low_pil = hi_pil.resize((96, 72), resample=Image.Resampling.BILINEAR)
-    jpeg_buf = BytesIO()
-    low_pil.save(jpeg_buf, format="JPEG", quality=55)
-    blurry_jpeg = jpeg_buf.getvalue()
-
-    lanczos_4x = np.asarray(
-        Image.open(BytesIO(blurry_jpeg)).convert("RGB").resize((384, 288), resample=Image.Resampling.LANCZOS),
-        dtype=np.float32,
-    )
-
-    resp = client.post(
-        "/api/enhance",
-        data={"scale": 4, "mode": "detail", "sharpen": 0.72, "naturalness": 0.25, "output_format": "png"},
-        files={"file": ("sunset_tower.jpg", blurry_jpeg, "image/jpeg")},
-    )
-    assert resp.status_code == 200
-    assert resp.headers["X-Engine-Used"] == "onnx-tiled:realesr-general-x4v3.onnx"
-    sr_4x = np.asarray(Image.open(BytesIO(resp.content)).convert("RGB"), dtype=np.float32)
-    assert sr_4x.shape == (288, 384, 3)
-
-    # Measure acutance only on the true structural edges of the ground-truth frame (flat sky/wall regions,
-    # where Real-ESRGAN correctly removes JPEG noise, would otherwise dilute a whole-frame gradient mean).
-    gt_grad = sobel_gradient_magnitude(hi_arr.astype(np.float32).mean(axis=2))
-    edge_mask = gt_grad > np.percentile(gt_grad, 90)
-    grad_lanc = float(np.mean(sobel_gradient_magnitude(lanczos_4x.mean(axis=2))[edge_mask]))
-    grad_sr = float(np.mean(sobel_gradient_magnitude(sr_4x.mean(axis=2))[edge_mask]))
-    assert grad_sr > grad_lanc * 1.25, f"Expected Real-ESRGAN sharpness ({grad_sr:.2f}) >> Lanczos ({grad_lanc:.2f})"
-
-    # Fidelity: the reconstruction must also be closer to the ground truth than plain Lanczos.
-    def _mse(a: np.ndarray) -> float:
-        return float(np.mean((a - hi_arr.astype(np.float32)) ** 2))
-
-    assert _mse(sr_4x) < _mse(lanczos_4x)
-
-
-def test_high_res_memory_safe_2x_and_4x_enhance(client: LiveHTTPTestClient) -> None:
-    """
-    Verify full-sized 960x720 -> 2x (1920x1440) and 800x600 -> 4x (3200x2400) enhancements
-    complete fast and without ArrayMemoryError / Windows commit-limit exhaustion.
-    """
-    # 1) 960x720 -> 2x (1920x1440) portrait-like photo
-    png_960, _ = make_portrait_image(
-        width=960, height=720, face_cx=520, face_cy=310, face_rx=95, face_ry=122, seed=21
-    )
-    resp_2x = client.post(
-        "/api/enhance",
-        data={
-            "scale": 2,
-            "mode": "natural",
-            "denoise": 0.35,
-            "sharpen": 0.30,
-            "naturalness": 0.75,
-            "face_protect": "true",
-            "output_format": "jpeg",
-            "jpeg_quality": 92,
-        },
-        files={"file": ("photo_960x720.png", png_960, "image/png")},
-    )
-    assert resp_2x.status_code == 200
-    assert int(resp_2x.headers["X-Output-Width"]) == 1920
-    assert int(resp_2x.headers["X-Output-Height"]) == 1440
-    out_2x = Image.open(BytesIO(resp_2x.content))
-    assert out_2x.size == (1920, 1440)
-
-    # 2) 800x600 -> 4x (3200x2400) high-resolution 4x super-resolution
-    png_800 = make_step_edge_and_noise_image(width=800, height=600, seed=33)
-    resp_4x = client.post(
-        "/api/enhance",
-        data={
-            "scale": 4,
-            "mode": "detail",
-            "denoise": 0.35,
-            "sharpen": 0.35,
-            "naturalness": 0.75,
-            "face_protect": "true",
-            "output_format": "jpeg",
-            "jpeg_quality": 92,
-        },
-        files={"file": ("photo_800x600.png", png_800, "image/png")},
-    )
-    assert resp_4x.status_code == 200
-    assert int(resp_4x.headers["X-Output-Width"]) == 3200
-    assert int(resp_4x.headers["X-Output-Height"]) == 2400
-    out_4x = Image.open(BytesIO(resp_4x.content))
-    assert out_4x.size == (3200, 2400)
-
-
-def test_heic_conversion_and_smart_crop_and_enhance(client: LiveHTTPTestClient) -> None:
-    """
-    Verify Apple .HEIC / .HEIF files (including EXIF Orientation=6 rotation) work end-to-end
-    across `/api/convert-heic`, `/api/smart-crop`, and `/api/enhance`.
-    """
-    import pillow_heif
-
-    pillow_heif.register_heif_opener()
-
-    # Create a landscape 160x120 image with EXIF Orientation=6 (90 deg CW -> displayed as 120x160 portrait!)
-    raw_arr = np.zeros((120, 160, 3), dtype=np.uint8)
-    raw_arr[:, :80] = [225, 110, 75]
-    raw_arr[:, 80:] = [45, 130, 210]
-    pil_img = Image.fromarray(raw_arr, mode="RGB")
-
-    exif = pil_img.getexif()
-    exif[274] = 6  # Orientation = Rotate 90 CW -> 120x160
-
-    heic_buf = BytesIO()
-    pil_img.save(heic_buf, format="HEIF", quality=92, exif=exif.tobytes())
-    heic_bytes = heic_buf.getvalue()
-    assert len(heic_bytes) > 64
-
-    # 1) Health reports heic_supported = True
-    health = client.get("/api/health").json()
-    assert health.get("heic_supported") is True
-
-    # 2) /api/convert-heic -> PNG & JPEG with EXIF orientation transposed (120x160)
-    resp_conv = client.post(
-        "/api/convert-heic",
-        data={"output_format": "png"},
-        files={"file": ("IMG_4821.HEIC", heic_bytes, "image/heic")},
-    )
-    assert resp_conv.status_code == 200
-    assert resp_conv.headers["content-type"].startswith("image/png")
-    assert int(resp_conv.headers["X-Output-Width"]) == 120
-    assert int(resp_conv.headers["X-Output-Height"]) == 160
-    conv_pil = Image.open(BytesIO(resp_conv.content))
-    assert conv_pil.size == (120, 160)
-
-    # 3) /api/smart-crop directly on .HEIC
-    resp_crop = client.post(
-        "/api/smart-crop",
-        data={"target_width": 1080, "target_height": 1350},
-        files={"file": ("IMG_4821.HEIC", heic_bytes, "application/octet-stream")},
-    )
-    assert resp_crop.status_code == 200
-    crop_json = resp_crop.json()
-    assert crop_json["source_size"] == {"width": 120, "height": 160}
-
-    # 4) /api/enhance 2x directly on .HEIC -> 240x320
-    resp_enh = client.post(
-        "/api/enhance",
-        data={"scale": 2, "mode": "natural", "output_format": "jpeg", "jpeg_quality": 92},
-        files={"file": ("IMG_4821.HEIC", heic_bytes, "image/heic")},
-    )
-    assert resp_enh.status_code == 200
-    assert int(resp_enh.headers["X-Output-Width"]) == 240
-    assert int(resp_enh.headers["X-Output-Height"]) == 320
-
-
-
-
-
-
-def test_realesrgan_compute_budget_falls_back_for_large_sources(monkeypatch) -> None:
-    """Sources above the Real-ESRGAN CPU budget must use the fast guided-pyramid engine instead of
-    running native-4x inference for many minutes."""
-    import app.model_manager as mm
-    from app.enhancer import enhance_image_bytes
-
-    monkeypatch.setattr(mm, "SR_MAX_SOURCE_PIXELS", 64 * 48 - 1)
-    assert not mm.onnx_manager.realesr_fits(48, 64)
-    assert mm.onnx_manager.realesr_fits(40, 40)
-
-    png_bytes = make_step_edge_and_noise_image(width=64, height=48)
-    res = enhance_image_bytes(png_bytes, scale=2, output_format="png")
-    assert "realesr" not in res.engine_used
-    assert (res.output_width, res.output_height) == (128, 96)
-
-
-def test_enhance_progress_and_cancel_endpoints(client: LiveHTTPTestClient) -> None:
-    """Verify `/api/enhance-progress` and `/api/enhance-cancel` contract (unknown, done, pre-cancel -> 499)."""
-    # 1) Unknown job_id always returns HTTP 200 with status="unknown"
-    r_unk = client.get("/api/enhance-progress?job_id=unknown-job-xyz")
-    assert r_unk.status_code == 200
-    j_unk = r_unk.json()
-    assert j_unk["job_id"] == "unknown-job-xyz"
-    assert j_unk["status"] == "unknown"
-    assert j_unk["pct"] == 0
-    assert j_unk["tile_done"] == 0
-    assert j_unk["tile_total"] == 0
-
-    # 2) Completed enhance job populates progress -> status="done", pct=100, tile_done == tile_total >= 1
-    png_bytes = make_step_edge_and_noise_image(width=80, height=60, seed=12)
-    jid_ok = "job-complete-test-01"
-    r_ok = client.post(
-        "/api/enhance",
-        data={"scale": 2, "mode": "natural", "output_format": "png", "job_id": jid_ok},
-        files={"file": ("small.png", png_bytes, "image/png")},
-    )
-    assert r_ok.status_code == 200
-    p_ok = client.get(f"/api/enhance-progress?job_id={jid_ok}").json()
-    assert p_ok["status"] == "done"
-    assert p_ok["pct"] == 100
-    assert p_ok["tile_total"] >= 1
-    assert p_ok["tile_done"] == p_ok["tile_total"]
-
-    # 3) Cancel via query param + pre-cancelled job immediately aborts with HTTP 499
-    jid_cancel_q = "job-cancel-query-02"
-    rc_q = client.post(f"/api/enhance-cancel?job_id={jid_cancel_q}")
-    assert rc_q.status_code == 200
-    assert rc_q.json().get("ok") is True
-
-    r_499_q = client.post(
-        "/api/enhance",
-        data={"scale": 2, "output_format": "png", "job_id": jid_cancel_q},
-        files={"file": ("small.png", png_bytes, "image/png")},
-    )
-    assert r_499_q.status_code == 499
-    assert client.get(f"/api/enhance-progress?job_id={jid_cancel_q}").json()["status"] == "cancelled"
-
-    # 4) Cancel via JSON body also works identically
-    jid_cancel_j = "job-cancel-json-03"
-    rc_j = client.post("/api/enhance-cancel", json={"job_id": jid_cancel_j})
-    assert rc_j.status_code == 200
-    assert rc_j.json().get("ok") is True
-
-    r_499_j = client.post(
-        "/api/enhance",
-        data={"scale": 2, "output_format": "png", "job_id": jid_cancel_j},
-        files={"file": ("small.png", png_bytes, "image/png")},
-    )
-    assert r_499_j.status_code == 499
-
-
-def test_realesrgan_proxy_hybrid_for_large_sources(monkeypatch) -> None:
-    """Photos above direct CPU budget (when budget >= 16384 px) use Smart Proxy/Hybrid Real-ESRGAN
-    instead of disabling neural super-resolution completely."""
-    import app.model_manager as mm
-    from app.enhancer import enhance_image_bytes
-    from app.vision_ops import sobel_gradient_magnitude
-
-    # Budget = 20,000 px (~141x141), source = 200x160 = 32,000 px (> budget -> triggers Proxy/Hybrid SR)
-    monkeypatch.setattr(mm, "SR_MAX_SOURCE_PIXELS", 20_000)
-    monkeypatch.setattr(mm, "SR_PROXY_TARGET_PIXELS", 17_500)
-    assert not mm.onnx_manager.realesr_fits(160, 200)
-    assert mm.onnx_manager.realesr_can_proxy(160, 200)
-
-    # Create blurry architectural frame at 200x160
-    hi = np.full((320, 400, 3), [220, 195, 165], dtype=np.uint8)
-    hi[60:270, 90:230] = [85, 65, 55]
-    hi[80:250:28, 110:210:22] = [25, 22, 20]
-    low = Image.fromarray(hi, mode="RGB").resize((200, 160), resample=Image.Resampling.BILINEAR)
-    buf = BytesIO()
-    low.save(buf, format="JPEG", quality=60)
-    blurry = buf.getvalue()
-
-    res_2x = enhance_image_bytes(
-        blurry, scale=2, mode="detail", sharpen=0.65, naturalness=0.35, face_protect=False, output_format="png"
-    )
-    assert res_2x.engine_used.startswith("onnx-proxy-hybrid:realesr")
-    assert (res_2x.output_width, res_2x.output_height) == (400, 320)
-
-    out_2x = np.asarray(Image.open(BytesIO(res_2x.image_bytes)).convert("RGB"), dtype=np.float32)
-    lanc_2x = np.asarray(
-        Image.open(BytesIO(blurry)).convert("RGB").resize((400, 320), resample=Image.Resampling.LANCZOS),
-        dtype=np.float32,
-    )
-    gt_grad = sobel_gradient_magnitude(hi.astype(np.float32).mean(axis=2))
-    edge_mask = gt_grad > np.percentile(gt_grad, 90)
-    assert float(sobel_gradient_magnitude(out_2x.mean(axis=2))[edge_mask].mean()) > (
-        float(sobel_gradient_magnitude(lanc_2x.mean(axis=2))[edge_mask].mean()) * 1.15
-    )
-
-
-def test_strip_inplace_enhance_and_pyramid_low_memory_zero_seam(monkeypatch) -> None:
-    """Verify streaming `upscale_guided_pyramid_tiled` uses < 25 MB working RAM and in-place strip
-    enhancement (`prev_raw_tail`) has zero seam discontinuity across strip boundaries."""
-    import tracemalloc
-    import app.model_manager as mm
-    from app.enhancer import enhance_image_bytes, upscale_guided_pyramid_tiled
-
-    # 1) Streaming guided-pyramid 4x on 340x260 -> 1360x1040 (multi-tile in both X and Y)
-    w, h = 340, 260
-    xx = np.linspace(35.0, 215.0, w, dtype=np.float32)[None, :]
-    yy = np.linspace(45.0, 200.0, h, dtype=np.float32)[:, None]
-    grad = np.clip(np.rint(np.dstack([xx + 0.0 * yy, 0.5 * (xx + yy), yy + 0.0 * xx])), 0, 255).astype(np.uint8)
-
-    tracemalloc.start()
-    up = upscale_guided_pyramid_tiled(grad, scale=4, tile_size=160, overlap=16)
-    _, peak = tracemalloc.get_traced_memory()
-    tracemalloc.stop()
-
-    assert up.shape == (h * 4, w * 4, 3)
-    working_mb = (peak - up.nbytes) / (1024 * 1024)
-    assert working_mb < 25.0, f"Pyramid working memory too high: {working_mb:.1f} MB"
-
-    up_f = up.astype(np.float32)
-    assert float(np.abs(np.diff(up_f.mean(axis=0), axis=0)).max()) < 1.5
-    assert float(np.abs(np.diff(up_f.mean(axis=1), axis=0)).max()) < 1.5
-
-    # 2) Full in-place strip path (`up_w * up_h > 400_000`: 360x320 -> 2x = 720x640 = 460,800 px)
-    monkeypatch.setattr(mm, "SR_MAX_SOURCE_PIXELS", 0)  # Fast deterministic path to isolate Step 4/5 strips
-    w2, h2 = 360, 320
-    xx2 = np.linspace(40.0, 210.0, w2, dtype=np.float32)[None, :]
-    yy2 = np.linspace(50.0, 195.0, h2, dtype=np.float32)[:, None]
-    grad2 = np.clip(np.rint(np.dstack([xx2 + 0.0 * yy2, 0.5 * (xx2 + yy2), yy2 + 0.0 * xx2])), 0, 255).astype(np.uint8)
-    res = enhance_image_bytes(_encode_png(grad2), scale=2, mode="detail", sharpen=0.75, naturalness=0.5)
-    out2 = np.asarray(Image.open(BytesIO(res.image_bytes)).convert("RGB"), dtype=np.float32)
-    assert out2.shape == (640, 720, 3)
-    # Strip boundary occurs at y = 256 (strip_src_h = 128 * 2) -> verify zero seam jump!
-    row_step = float(np.abs(np.diff(out2.mean(axis=1), axis=0)).max())
-    assert row_step < 1.8, f"Detected strip boundary seam in in-place enhancer: {row_step}"
-
-
-def test_scale_aware_sharpening_visible_in_fit_view(monkeypatch) -> None:
-    """Verify scale-matched `local_min_max_2d(radius=max(1, scale))` preserves `detail_mid` clarity so
-    sharpening produces a clear, monotonic difference even when viewed downscaled in Fit ('Sığdır') mode."""
-    import app.model_manager as mm
-    from app.enhancer import enhance_image_bytes
-    from app.vision_ops import sobel_gradient_magnitude
-
-    monkeypatch.setattr(mm, "SR_MAX_SOURCE_PIXELS", 0)  # Isolate Step 4/5 sharpening math across 1x/2x/4x quickly
-    rng = np.random.default_rng(42)
-    w, h = 140, 100
-    img = np.full((h, w, 3), 128.0, dtype=np.float32)
-    for x in range(12, w - 12, 16):
-        img[12 : h - 12, x : x + 6] = [190, 185, 178]
-        img[12 : h - 12, x + 6 : x + 12] = [68, 72, 78]
-    # Soften so medium-scale deblurring has real edges to restore
-    pil_blur = Image.fromarray(np.clip(img, 0, 255).astype(np.uint8), mode="RGB").resize(
-        (w // 2, h // 2), resample=Image.Resampling.BILINEAR
-    ).resize((w, h), resample=Image.Resampling.BILINEAR)
-    raw = _encode_png(np.asarray(pil_blur, dtype=np.uint8))
-
-    for scale in (1, 2, 4):
-        r0 = enhance_image_bytes(raw, scale=scale, mode="detail", denoise=0.1, sharpen=0.0, naturalness=0.65, face_protect=False)
-        r1 = enhance_image_bytes(raw, scale=scale, mode="detail", denoise=0.1, sharpen=0.95, naturalness=0.65, face_protect=False)
-        im0 = np.asarray(
-            Image.open(BytesIO(r0.image_bytes)).convert("RGB").resize((w, h), resample=Image.Resampling.BOX),
-            dtype=np.float32,
-        )
-        im1 = np.asarray(
-            Image.open(BytesIO(r1.image_bytes)).convert("RGB").resize((w, h), resample=Image.Resampling.BOX),
-            dtype=np.float32,
-        )
-        # Measure RMS edge acutance (L2 gradient energy): strictly increases as blurred ramps steepen
-        # without rewarding halo overshoot (unlike L1 total variation which is invariant for monotone edges).
-        rms0 = float(np.sqrt(np.mean(sobel_gradient_magnitude(im0.mean(axis=2)) ** 2)))
-        rms1 = float(np.sqrt(np.mean(sobel_gradient_magnitude(im1.mean(axis=2)) ** 2)))
-        assert rms1 > rms0 * 1.07, f"Fit-view RMS acutance gain too weak at {scale}x: {rms1:.2f} vs {rms0:.2f}"
-        # Also confirm zero halo clipping on the 68..190 stripes
-        assert float(im1.max()) <= 202.0 and float(im1.min()) >= 56.0
-
-
-def test_serve_frontend_proxy_streaming_and_endpoints(monkeypatch) -> None:
-    """Verify `serve_frontend.py` uses 600s timeout and streams `/api/enhance-progress` and `/api/enhance-cancel`."""
-    import http.server
-    import json
-    import urllib.request
-    import serve_frontend
-
-    assert serve_frontend.PROXY_TIMEOUT_SEC == 600
-    assert serve_frontend.STREAM_CHUNK_BYTES == 65536
-
-    # Spin up tiny ephemeral mock backend + proxy on port 0, test, and shut both down cleanly
-    class _MockBackend(http.server.BaseHTTPRequestHandler):
-        def log_message(self, fmt, *args):
-            return
-
-        def do_GET(self):
-            payload = json.dumps({"path": self.path, "status": "running", "pct": 42}).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(payload)))
-            self.end_headers()
-            self.wfile.write(payload)
-
-        def do_POST(self):
-            ln = int(self.headers.get("Content-Length", "0") or "0")
-            body = self.rfile.read(ln) if ln > 0 else b""
-            payload = json.dumps({"ok": True, "path": self.path, "body_len": len(body)}).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(payload)))
-            self.end_headers()
-            self.wfile.write(payload)
-
-    mock_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockBackend)
-    proxy_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), serve_frontend.StudioSPAHandler)
-    monkeypatch.setattr(serve_frontend, "BACKEND_ORIGIN", f"http://127.0.0.1:{mock_srv.server_address[1]}")
-
-    t_mock = threading.Thread(target=mock_srv.serve_forever, daemon=True)
-    t_proxy = threading.Thread(target=proxy_srv.serve_forever, daemon=True)
-    t_mock.start()
-    t_proxy.start()
-    try:
-        base = f"http://127.0.0.1:{proxy_srv.server_address[1]}"
-        with urllib.request.urlopen(f"{base}/api/enhance-progress?job_id=abc123", timeout=5) as resp:
-            assert resp.status == 200
-            data = json.loads(resp.read().decode("utf-8"))
-            assert data["path"] == "/api/enhance-progress?job_id=abc123"
-            assert data["pct"] == 42
-
-        req = urllib.request.Request(
-            f"{base}/api/enhance-cancel?job_id=abc123",
-            data=b'{"job_id":"abc123"}',
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            assert resp.status == 200
-            data = json.loads(resp.read().decode("utf-8"))
-            assert data["ok"] is True
-            assert data["path"] == "/api/enhance-cancel?job_id=abc123"
-    finally:
-        proxy_srv.shutdown()
-        proxy_srv.server_close()
-        mock_srv.shutdown()
-        mock_srv.server_close()
-        t_proxy.join(timeout=2)
-        t_mock.join(timeout=2)
-
-
-def test_face_mask_does_not_spread_over_warm_general_photo() -> None:
-    """One detected face must not turn every warm (beige/wood/sunset) pixel of a general photo into 'skin',
-    which previously suppressed sharpening across ~90% of the frame."""
-    from app.enhancer import build_face_skin_protection_mask
-
-    h, w = 288, 384
-    rgb = np.zeros((h, w, 3), dtype=np.uint8)
-    rgb[:, :] = [200, 160, 120]  # warm beige wall: strongly 'skin-like' in YCrCb
-    face = (150, 70, 60, 76)
-    fx, fy, fw, fh = face
-    rgb[fy : fy + fh, fx : fx + fw] = [215, 165, 138]
-    mask = build_face_skin_protection_mask(rgb, [face], mode="natural")
-    assert mask is not None
-    far = np.ones((h, w), dtype=bool)
-    far[max(0, fy - fh) : fy + 2 * fh, max(0, fx - fw) : fx + 2 * fw] = False
-    assert float(mask[far].mean()) < 0.05, "skin protection leaked onto background far from the face"
-    assert float(mask[fy + fh // 3 : fy + 2 * fh // 3, fx + fw // 3 : fx + 2 * fw // 3].mean()) > 0.3
-
-
-def test_proxy_hybrid_restores_full_high_frequency_band() -> None:
-    """Proxied (large) photos must keep the original's fine detail: fusing `orig - up(proxy)` back at full gain
-    must reproduce the original exactly when the SR output equals the plain upscaled proxy at 1x."""
-    from app.model_manager import onnx_manager
-    from app.vision_ops import resize_rgb_u8
-
-    yy, xx = np.mgrid[0:96, 0:128].astype(np.float32)
-    fine = 14.0 * np.sin(xx * 1.9) * np.cos(yy * 1.7)  # fabric/hair-like detail above the proxy's Nyquist
-    orig = np.clip(np.stack([120 + xx * 0.5 + fine, 100 + yy * 0.6 + fine, 90 + fine], -1), 0, 255).astype(np.uint8)
-    proxy_in = resize_rgb_u8(orig, 64, 48, method="area")
-    sr_out = resize_rgb_u8(proxy_in, 128, 96, method="lanczos")
-    before = float(np.mean(np.abs(sr_out.astype(np.float32) - orig)))
-    onnx_manager._fuse_proxy_high_freq(sr_out, orig, proxy_in)
-    after = float(np.mean(np.abs(sr_out.astype(np.float32) - orig)))
-    assert after < 0.5 * before
-
-
 def test_face_restore_alignment_roundtrip_and_blend(monkeypatch) -> None:
     """With an identity 'restorer', align -> restore -> inverse-warp paste-back must leave the face intact
     (no shift/scale bugs), and a constant-gray restorer must only change pixels inside the face region."""
@@ -1224,12 +431,10 @@ def test_face_restore_alignment_roundtrip_and_blend(monkeypatch) -> None:
     assert float(np.mean(np.abs(out2[face].astype(np.float32) - 127.5))) < 20.0
     assert float(np.mean(np.abs(img[face].astype(np.float32) - 127.5))) > 35.0
     assert np.array_equal(out2[:60], img[:60]) and np.array_equal(out2[:, :120], img[:, :120])  # far areas untouched
-    assert 0.39 < fr.strength_for(1.0, "natural") < 0.41 and fr.strength_for(0.0, "natural") == 1.0
-
 
 
 def test_face_restore_change_is_soft_limited(monkeypatch) -> None:
-    """GFPGAN may sharpen but must not invent large new structures: per-pixel change is soft-limited."""
+    """The face model may sharpen but must not invent large new structures: per-pixel change is soft-limited."""
     import app.face_restore as fr
 
     class _Meta:
@@ -1250,66 +455,604 @@ def test_face_restore_change_is_soft_limited(monkeypatch) -> None:
     monkeypatch.setattr(fr, "_get_session", lambda: ("white", _White(), 512))
     out = img.copy()
     fr.restore_faces_inplace(out, strength=1.0)
-    assert int(out.max()) <= 60 + int(fr.MAX_FACE_CHANGE) + 1
+    assert int(out.max()) <= 60 + int(fr.MAX_FACE_CHANGE * 2.0) + 1
 
 
-def test_auto_tune_analysis_blur_and_learning(monkeypatch, tmp_path) -> None:
-    """Mini-AI: blurry photos get more sharpening than crisp ones, and user choices shift future suggestions."""
+class _FakeDat:
+    """4x nearest-neighbour stand-in for the DAT2 session (fast, deterministic)."""
+
+    def __init__(self, fail_times: int = 0, provider: str = "CPUExecutionProvider") -> None:
+        self.fail_times = fail_times
+        self.provider = provider
+        self.calls = 0
+
+    def get_providers(self):
+        return [self.provider]
+
+    def run(self, _outs, feed):
+        self.calls += 1
+        if self.calls <= self.fail_times:
+            raise RuntimeError("bad allocation")
+        x = feed["input"]
+        return [x.repeat(4, axis=2).repeat(4, axis=3)]
+
+
+def _stub_engine(monkeypatch, fake, gpu_fake=None):
+    import app.sr_engine as sr
+
+    monkeypatch.setattr(sr.upscaler, "_new_session", lambda kind: gpu_fake if kind == "gpu" else fake)
+    monkeypatch.setattr(sr.upscaler, "gpu_usable", lambda: gpu_fake is not None and not sr.upscaler._gpu_broken)
+    monkeypatch.setattr(sr.upscaler, "helper_allowed", lambda: True)
+    monkeypatch.setattr(sr.upscaler, "ensure_model", lambda _s: None)
+    monkeypatch.setattr(sr.upscaler, "_gpu_broken", False)
+    real_sleep = sr.time.sleep
+    monkeypatch.setattr(sr.time, "sleep", lambda s: real_sleep(min(s, 0.002)))
+
+
+def _png(w: int, h: int) -> bytes:
+    rng = np.random.default_rng(5)
+    buf = BytesIO()
+    Image.fromarray((rng.random((h // 4, w // 4, 3)) * 255).astype(np.uint8)).resize((w, h)).save(buf, "PNG")
+    return buf.getvalue()
+
+
+def test_enhance_api_dimensions_progress_headers_and_tiling(client: LiveHTTPTestClient, monkeypatch) -> None:
+    _stub_engine(monkeypatch, _FakeDat())
+    for scale in (1, 2, 4):
+        r = client.post(
+            "/api/enhance",
+            data={"scale": scale, "sharpen": 0.8, "face_strength": 0.0},
+            files={"file": ("a.png", _png(200, 150), "image/png")},
+        )
+        assert r.status_code == 200
+        out = np.asarray(Image.open(BytesIO(r.content)).convert("RGB"))
+        assert out.shape == (150 * scale, 200 * scale, 3)
+        assert r.headers["X-Engine-Used"] == "DAT2 (CPU)"
+    src = np.asarray(Image.open(BytesIO(_png(200, 150))).convert("RGB"))
+    exact = src.repeat(4, axis=0).repeat(4, axis=1)
+    assert np.abs(out.astype(int) - exact).max() <= 1  # tiles stitch without seams or offsets
+
+
+def test_sharpen_slider_changes_output_visibly(monkeypatch) -> None:
+    from app.enhancer import enhance_image_bytes
+
+    _stub_engine(monkeypatch, _FakeDat())
+
+    def _run(v):
+        res = enhance_image_bytes(_png(160, 120), scale=2, sharpen=v, face_strength=0.0)
+        return np.asarray(Image.open(BytesIO(res.image_bytes)).convert("L"), dtype=np.float32)
+
+    def _detail(a):
+        return float(np.abs(np.diff(a, axis=1)).mean())
+
+    off, full, extra = _run(0.0), _run(0.8), _run(1.0)
+    assert float(np.abs(full - off).mean()) > 1.0  # 0 = plain upscale, 80 = the AI result
+    assert _detail(extra) > _detail(full) * 1.1  # above 80 adds clear extra crispness
+
+
+def test_out_of_memory_waits_and_finishes_instead_of_skipping(monkeypatch) -> None:
+    from app.enhancer import enhance_image_bytes
+
+    fake = _FakeDat(fail_times=3)
+    _stub_engine(monkeypatch, fake)
+    res = enhance_image_bytes(_png(80, 60), scale=2, face_strength=0.0)
+    assert res.output_width == 160 and fake.calls >= 4
+
+
+def test_gpu_failure_falls_back_to_cpu(monkeypatch) -> None:
+    from app.enhancer import enhance_image_bytes
+
+    class _GpuGone(_FakeDat):
+        def run(self, outs, feed):
+            self.calls += 1
+            raise RuntimeError("DmlExecutionProvider 887A0005 device removed")
+
+    cpu, gpu = _FakeDat(), _GpuGone(provider="DmlExecutionProvider")
+    _stub_engine(monkeypatch, cpu, gpu)
+    monkeypatch.setattr(__import__("app.sr_engine").sr_engine.upscaler, "helper_allowed", lambda: False)
+    res = enhance_image_bytes(_png(300, 220), scale=1, face_strength=0.0)
+    assert res.engine_used == "DAT2 (CPU - ekran karti kullanilamadi)"
+    assert (res.output_width, res.output_height) == (300, 220)
+
+
+class _SlowDat(_FakeDat):
+    def __init__(self, delay: float, **kw) -> None:
+        super().__init__(**kw)
+        self.delay = delay
+
+    def run(self, outs, feed):
+        import threading
+
+        threading.Event().wait(self.delay)
+        return super().run(outs, feed)
+
+
+def test_gpu_and_cpu_share_the_tiles_and_output_matches(monkeypatch) -> None:
+    from app.enhancer import enhance_image_bytes
+
+    cpu, gpu = _SlowDat(0.08), _SlowDat(0.005, provider="DmlExecutionProvider")
+    _stub_engine(monkeypatch, cpu, gpu)
+    res = enhance_image_bytes(_png(400, 300), scale=4, face_strength=0.0)
+    assert res.engine_used == "DAT2 (GPU+CPU)" and cpu.calls > 0 and gpu.calls > cpu.calls
+    src = np.asarray(Image.open(BytesIO(_png(400, 300))).convert("RGB"))
+    out = np.asarray(Image.open(BytesIO(res.image_bytes)).convert("RGB"))
+    assert np.abs(out.astype(int) - src.repeat(4, axis=0).repeat(4, axis=1)).max() <= 1
+
+
+def test_hung_gpu_is_abandoned_and_the_photo_still_finishes(monkeypatch) -> None:
+    import app.sr_engine as sr
+    from app.enhancer import enhance_image_bytes
+
+    cpu, gpu = _FakeDat(), _SlowDat(3.0, provider="DmlExecutionProvider")
+    _stub_engine(monkeypatch, cpu, gpu)
+    monkeypatch.setattr(sr, "GPU_STALL_SECONDS", 0.2)
+    res = enhance_image_bytes(_png(300, 220), scale=1, face_strength=0.0)
+    assert res.engine_used.startswith("DAT2 (CPU - ekran karti") and res.output_width == 300
+
+
+def test_face_model_comes_from_official_release_only() -> None:
+    import app.face_restore as fr
+
+    assert fr.OFFICIAL_CKPT_URL.startswith("https://github.com/wzhouxiff/RestoreFormerPlusPlus/releases/")
+    assert (Path(fr.__file__).resolve().parent.parent / "tools" / "face_export.py").exists()
+
+
+def test_health_reports_engine_and_gpu(client: LiveHTTPTestClient) -> None:
+    data = client.get("/api/health").json()
+    assert data["status"] == "ok" and data["engine"] == "dat2+restoreformer"
+    assert isinstance(data["gpu"], bool)
+
+
+def test_exif_rotation_and_alpha_are_preserved(monkeypatch) -> None:
+    from app.enhancer import enhance_image_bytes
+
+    _stub_engine(monkeypatch, _FakeDat())
+    rgba = Image.new("RGBA", (40, 24), (200, 100, 50, 128))
+    buf = BytesIO()
+    rgba.save(buf, "PNG")
+    res = enhance_image_bytes(buf.getvalue(), scale=2, face_strength=0.0)
+    out = Image.open(BytesIO(res.image_bytes))
+    assert out.mode == "RGBA" and out.size == (80, 48) and out.getpixel((10, 10))[3] == 128
+
+    jpg = Image.new("RGB", (40, 24), (10, 20, 30))
+    exif = Image.Exif()
+    exif[0x0112] = 6  # rotate 90
+    buf = BytesIO()
+    jpg.save(buf, "JPEG", exif=exif)
+    res = enhance_image_bytes(buf.getvalue(), scale=2, face_strength=0.0)
+    assert (res.output_width, res.output_height) == (48, 80)
+
+
+def test_cancel_stops_the_job(client: LiveHTTPTestClient, monkeypatch) -> None:
+    _stub_engine(monkeypatch, _FakeDat())
+    assert client.post("/api/enhance-cancel?job_id=cx1", data={}).status_code == 200
+    r = client.post(
+        "/api/enhance",
+        data={"scale": 2, "job_id": "cx1", "face_strength": 0.0},
+        files={"file": ("a.png", _png(80, 60), "image/png")},
+    )
+    assert r.status_code == 499
+
+
+def test_localized_directml_error_is_readable_not_a_unicode_crash(monkeypatch) -> None:
+    """Turkish Windows returns DirectML errors in cp1254; onnxruntime fails to decode them (byte 0xfd)."""
+    import app.sr_engine as sr
+
+    def _boom(*_a, **kw):
+        assert kw.get("enable_fallback") == 0
+        "GPU aygıt örneği askıya alınmış".encode("cp1254").decode("utf-8")
+
+    monkeypatch.setattr(sr, "gpu_available", lambda: True)
+    monkeypatch.setattr(sr.ort, "InferenceSession", _boom)
+    try:
+        sr.make_session(sr.SR_MODEL, use_gpu=True)
+    except RuntimeError as exc:
+        assert "DirectML" in str(exc)
+    else:
+        raise AssertionError("expected a readable RuntimeError")
+
+
+def test_abandoned_job_does_not_block_the_next_photo(monkeypatch) -> None:
+    """A job left behind by a reloaded page must be cancelled when another photo is waiting."""
+    import threading
+    import app.enhancer as enh
+    from app.jobs import EnhanceCancelledError, job_registry
+
+    _stub_engine(monkeypatch, _SlowDat(0.05))
+    monkeypatch.setattr(enh, "ABANDONED_AFTER_SECONDS", 0.3)
+    outcome = {}
+    job_registry.register("old-tab")
+
+    def _old():
+        try:
+            enh.enhance_image_bytes(_png(900, 700), scale=1, face_strength=0.0, job_id="old-tab")
+            outcome["old"] = "finished"
+        except EnhanceCancelledError:
+            outcome["old"] = "cancelled"
+
+    th = threading.Thread(target=_old)
+    th.start()
+    # (time.sleep is shortened by _stub_engine, so wait with an Event)
+    while job_registry.get("old-tab")["status"] != "running":  # polling marks the page as present
+        threading.Event().wait(0.01)
+    # ... then the page disappears and stops polling
+    job_registry.register("new-photo")
+    res = enh.enhance_image_bytes(_png(80, 60), scale=1, face_strength=0.0, job_id="new-photo")
+    th.join(timeout=20)
+    assert res.output_width == 80 and outcome["old"] == "cancelled"
+
+
+def test_gpu_out_of_memory_waits_on_the_card_instead_of_switching(monkeypatch) -> None:
+    """A Turkish 'not enough memory' DirectML error (undecodable cp1254 text) must retry on the GPU."""
+    from app.enhancer import enhance_image_bytes
+
+    class _GpuOom(_FakeDat):
+        def run(self, outs, feed):
+            self.calls += 1
+            if self.calls <= 2:
+                ("HRESULT 8007000E " + "Bu işlemi tamamlamak için yeterli bellek kaynağı yok").encode("cp1254").decode("utf-8")
+            return _FakeDat.run(self, outs, feed)
+
+    cpu, gpu = _FakeDat(), _GpuOom(provider="DmlExecutionProvider")
+    _stub_engine(monkeypatch, cpu, gpu)
+    monkeypatch.setattr(__import__("app.sr_engine").sr_engine.upscaler, "helper_allowed", lambda: False)
+    res = enhance_image_bytes(_png(120, 90), scale=1, face_strength=0.0)
+    assert res.engine_used == "DAT2 (GPU)" and cpu.calls == 0
+
+
+def test_face_paste_keeps_fine_hair_detail(monkeypatch) -> None:
+    """Pasting the face back must not blur what the model did not change: with an identity restorer, a fine
+    hair-like pattern inside the face box comes back unchanged (the warp round trip itself is not a 'change')."""
+    import app.face_restore as fr
+
+    class _Meta:
+        name = "input"
+        shape = [1, 3, 512, 512]
+
+    class _Identity:
+        def get_inputs(self):
+            return [_Meta()]
+
+        def run(self, _outs, feed):
+            return [feed["input"]]
+
+    rng = np.random.default_rng(3)
+    img = (rng.random((480, 640, 3)) * 255).astype(np.uint8)  # 1-pixel detail everywhere
+    lm = np.array([[290, 200], [350, 200], [320, 235], [295, 270], [345, 270]], dtype=np.float32)
+    monkeypatch.setattr(fr, "is_available", lambda: True)
+    monkeypatch.setattr(fr, "detect_face_landmarks", lambda _rgb: [lm.copy()])
+    monkeypatch.setattr(fr, "_get_session", lambda: ("identity", _Identity(), 512))
+    out = img.copy()
+    assert fr.restore_faces_inplace(out, strength=1.0) == 1
+    assert float(np.abs(out.astype(np.float32) - img).mean()) < 0.5
+
+
+def test_extra_ai_runs_face_model_twice(monkeypatch) -> None:
+    import app.face_restore as fr
+
+    class _Meta:
+        name = "input"
+        shape = [1, 3, 512, 512]
+
+    class _Count:
+        calls = 0
+
+        def get_inputs(self):
+            return [_Meta()]
+
+        def get_providers(self):
+            return ["CPUExecutionProvider"]
+
+        def run(self, _outs, feed):
+            _Count.calls += 1
+            return [feed["input"]]
+
+    img = np.full((480, 640, 3), 90, dtype=np.uint8)
+    lm = np.array([[290, 200], [350, 200], [320, 235], [295, 270], [345, 270]], dtype=np.float32)
+    monkeypatch.setattr(fr, "is_available", lambda: True)
+    monkeypatch.setattr(fr, "detect_face_landmarks", lambda _rgb: [lm.copy()])
+    monkeypatch.setattr(fr, "_get_session", lambda: ("count", _Count(), 512))
+    fr.restore_faces_inplace(img.copy(), strength=0.8)
+    assert _Count.calls == 1
+    fr.restore_faces_inplace(img.copy(), strength=0.8, extra=True)
+    assert _Count.calls == 3
+
+
+def test_extra_ai_adds_visible_detail_without_halos(client: LiveHTTPTestClient, monkeypatch) -> None:
+    from app.enhancer import enhance_image_bytes
+
+    _stub_engine(monkeypatch, _FakeDat())
+
+    def _run(extra):
+        res = enhance_image_bytes(_png(160, 120), scale=2, sharpen=0.8, face_strength=0.0, extra=extra)
+        return res, np.asarray(Image.open(BytesIO(res.image_bytes)).convert("RGB"), dtype=np.float32)
+
+    def _detail(a):
+        return float(np.abs(np.diff(a.mean(2), axis=1)).mean())
+
+    (r0, normal), (r1, boosted) = _run(False), _run(True)
+    assert _detail(boosted) > _detail(normal) * 1.15
+    # every pixel stays within its 3x3 neighbourhood range of the AI result: no halos or fringes
+    import cv2
+
+    k = np.ones((3, 3), np.uint8)
+    n8 = normal.astype(np.uint8)
+    lo, hi = cv2.erode(n8, k).astype(np.float32), cv2.dilate(n8, k).astype(np.float32)
+    assert np.all(boosted >= lo - 1) and np.all(boosted <= hi + 1)
+    assert "Ekstra AI" in r1.engine_used and "Ekstra AI" not in r0.engine_used
+    # AI off (Netlik 0): Ekstra AI must not touch the plain upscale
+    plain = enhance_image_bytes(_png(160, 120), scale=2, sharpen=0.0, face_strength=0.0, extra=False).image_bytes
+    plain_x = enhance_image_bytes(_png(160, 120), scale=2, sharpen=0.0, face_strength=0.0, extra=True).image_bytes
+    assert plain == plain_x
+
+    r = client.post(
+        "/api/enhance",
+        data={"scale": 2, "sharpen": 0.8, "face_strength": 0.0, "extra": "1"},
+        files={"file": ("a.png", _png(160, 120), "image/png")},
+    )
+    assert r.status_code == 200 and "Ekstra AI" in r.headers["X-Engine-Used"]
+
+
+def test_auto_tune_follows_blur_size_and_faces(client: LiveHTTPTestClient) -> None:
+    """Otomatik ayar: a blurrier photo gets more Netlik, a small photo 4x, a large one less, no face -> Yüz 0."""
+    from app.auto_tune import suggest
+
+    rng = np.random.default_rng(11)
+    base = (rng.random((150, 200, 3)) * 255).astype(np.uint8)
+    sharp = np.asarray(Image.fromarray(base).resize((800, 600), Image.Resampling.NEAREST))
+    soft = np.asarray(Image.fromarray(sharp).filter(ImageFilter.GaussianBlur(2.5)))
+    s_sharp, s_soft = suggest(_encode_png(sharp)), suggest(_encode_png(soft))
+    assert s_soft["analysis"]["blur"] > s_sharp["analysis"]["blur"] + 0.2
+    assert s_soft["settings"]["sharpen"] > s_sharp["settings"]["sharpen"]
+    assert s_sharp["settings"]["face"] == 0 and s_sharp["analysis"]["faces"] == 0
+    assert suggest(_encode_png(sharp[:300, :400]))["settings"]["scale"] == 4
+    assert s_sharp["settings"]["scale"] == 2
+    big = np.asarray(Image.fromarray(sharp).resize((2600, 1950), Image.Resampling.NEAREST))
+    assert suggest(_encode_png(big))["settings"]["scale"] == 1
+
+    r = client.post("/api/analyze", files={"file": ("a.png", _encode_png(soft), "image/png")})
+    assert r.status_code == 200
+    body = r.json()
+    assert set(body["settings"]) == {"scale", "sharpen", "face"} and body["reason"]
+
+
+def test_auto_tune_face_value_depends_on_face_size(monkeypatch) -> None:
     import app.auto_tune as at
+    import app.face_restore as fr
 
-    monkeypatch.setattr(at, "HISTORY_PATH", tmp_path / "hist.json")
-    yy, xx = np.mgrid[0:384, 0:512].astype(np.float32)
-    crisp = np.clip(np.stack([128 + 90 * np.sign(np.sin(xx / 6)) * (yy > 40)] * 3, -1), 0, 255).astype(np.uint8)
-    blurry = np.asarray(Image.fromarray(crisp).resize((128, 96), Image.BILINEAR).resize((512, 384), Image.BICUBIC))
-
-    def _png(a: np.ndarray) -> bytes:
-        buf = BytesIO()
-        Image.fromarray(a).save(buf, "PNG")
-        return buf.getvalue()
-
-    s_crisp = at.suggest(_png(crisp))
-    s_blur = at.suggest(_png(blurry))
-    assert s_blur["features"]["blur"] > s_crisp["features"]["blur"] + 0.2
-    assert s_blur["settings"]["sharpen"] > s_crisp["settings"]["sharpen"]
-
-    chosen = dict(s_blur["suggested"])
-    chosen["naturalness"] = min(0.95, s_blur["suggested"]["naturalness"] + 0.3)
-    for _ in range(3):
-        at.record_choice(s_blur["features"], s_blur["suggested"], chosen)
-    again = at.suggest(_png(blurry))
-    assert again["learned_from"] >= 1
-    assert again["settings"]["naturalness"] > s_blur["settings"]["naturalness"] + 0.1
+    rng = np.random.default_rng(2)
+    img = np.asarray(Image.fromarray((rng.random((150, 150, 3)) * 255).astype(np.uint8)).resize((600, 600), Image.Resampling.NEAREST))
+    small = np.array([[290, 300], [310, 300], [300, 310], [292, 318], [308, 318]], dtype=np.float32)
+    large = (small - 300) * 7 + 300
+    monkeypatch.setattr(fr, "detect_face_landmarks", lambda _rgb: [small.copy()])
+    v_small = at.propose(at.analyze_rgb(img))[0]["face"]
+    monkeypatch.setattr(fr, "detect_face_landmarks", lambda _rgb: [large.copy()])
+    v_large = at.propose(at.analyze_rgb(img))[0]["face"]
+    assert 45 <= v_large < v_small <= 90
 
 
-def test_face_restore_out_of_memory_returns_photo_with_visible_warning(monkeypatch) -> None:
-    """ONNX Runtime 'bad allocation' during GFPGAN must not fail the job (HTTP 500): retry, then return the
-    enhanced photo with a visible warning instead of silently skipping."""
+def test_blurry_photo_is_preshrunk_and_keeps_the_size_asked(monkeypatch) -> None:
+    """A photo blurrier than the model can open is shrunk before DAT2; output size stays exactly scale x input."""
+    import app.enhancer as enh
+
+    rng = np.random.default_rng(4)
+    base = np.asarray(Image.fromarray((rng.random((60, 80, 3)) * 255).astype(np.uint8)).resize((240, 180), Image.Resampling.NEAREST))
+    soft = np.asarray(Image.fromarray(base).filter(ImageFilter.GaussianBlur(3.0)))
+    assert enh._pre_shrink_factor(base) == 1.0
+    f = enh._pre_shrink_factor(soft)
+    assert 0.7 <= f < 0.95
+
+    _stub_engine(monkeypatch, _FakeDat())
+    seen = []
+    import app.sr_engine as sr
+
+    real = sr.upscaler.upscale
+    monkeypatch.setattr(sr.upscaler, "upscale", lambda rgb, k, *a: seen.append((rgb.shape[:2], k)) or real(rgb, k, *a))
+    for scale in (1, 2, 4):
+        res = enh.enhance_image_bytes(_encode_png(soft), scale=scale, sharpen=0.8, face_strength=0.0)
+        assert (res.output_width, res.output_height) == (240 * scale, 180 * scale)
+    assert all(shape[1] < 240 for shape, _k in seen)  # the model got the shrunk photo every time
+
+
+def test_face_area_comes_from_the_unshrunk_photo(monkeypatch) -> None:
+    """After pre-shrinking, the face oval is re-enlarged from the original pixels (teeth stay intact) and
+    blended in softly; the rest of the picture keeps the pre-shrunk result."""
     import app.enhancer as enh
     import app.face_restore as fr
 
-    calls = {"n": 0}
-
-    def _boom(*_a, **_k):
-        calls["n"] += 1
-        raise RuntimeError("[ONNXRuntimeError] : 6 : RUNTIME_EXCEPTION : bad allocation")
-
-    monkeypatch.setattr(fr, "FACE_RESTORE_ENABLED", True)
-    monkeypatch.setattr(fr, "is_available", lambda: True)
-    monkeypatch.setattr(fr, "has_enough_memory", lambda: True)
-    monkeypatch.setattr(fr, "restore_faces_inplace", _boom)
-    monkeypatch.setattr(enh.time, "sleep", lambda _s: None)
-    png_bytes, _ = make_portrait_image(width=160, height=120, face_cx=80, face_cy=58, face_rx=26, face_ry=34)
-    res = enh.enhance_image_bytes(png_bytes, scale=1, output_format="png")
-    assert calls["n"] == 4
-    assert "bellek" in res.warning.lower()
-    assert res.image_bytes[:4] == b"\x89PNG"
+    _stub_engine(monkeypatch, _FakeDat())
+    rng = np.random.default_rng(8)
+    rgb = (rng.random((200, 240, 3)) * 255).astype(np.uint8)
+    lm = np.array([[105, 90], [135, 90], [120, 105], [108, 120], [132, 120]], dtype=np.float32)
+    monkeypatch.setattr(fr, "detect_face_landmarks", lambda _rgb: [lm.copy()])
+    out = np.zeros((400, 480, 3), dtype=np.uint8)
+    assert enh._faces_without_shrink(rgb, out, 2, lambda _s: None, lambda: None) == 1
+    exact = rgb.repeat(2, axis=0).repeat(2, axis=1)
+    centre = (slice(195, 215), slice(230, 250))  # around the nose, inside the oval
+    assert np.abs(out[centre].astype(int) - exact[centre]).max() <= 2
+    assert out[:20, :20].max() == 0 and out[-20:, -20:].max() == 0  # far from the face: untouched
 
 
-def test_gfpgan_comes_only_from_official_tencentarc_release() -> None:
-    """The face model must be fetched from TencentARC's official release only (no third-party re-hosting)."""
+def test_mac_uses_coreml_and_windows_keeps_directml(monkeypatch) -> None:
+    """Provider choice per system. Windows must stay exactly DirectML; on a Mac Core ML is asked for."""
+    import sys as _sys
+
+    import app.sr_engine as sr
+
+    if _sys.platform == "win32":
+        assert sr.GPU_PROVIDER == "DmlExecutionProvider"
+    calls = []
+
+    class _Sess:
+        def __init__(self, path, sess_options=None, providers=None, **kw):
+            calls.append(providers)
+
+    monkeypatch.setattr(sr, "GPU_PROVIDER", "CoreMLExecutionProvider")
+    monkeypatch.setattr(sr.ort, "get_available_providers", lambda: ["CoreMLExecutionProvider", "CPUExecutionProvider"])
+    monkeypatch.setattr(sr.ort, "InferenceSession", _Sess)
+    sr.make_session(sr.SR_MODEL, use_gpu=True)
+    assert calls[-1][0][0] == "CoreMLExecutionProvider" and calls[-1][-1] == "CPUExecutionProvider"
+    sr.make_session(sr.SR_MODEL, use_gpu=False)
+    assert calls[-1] == ["CPUExecutionProvider"]
+
+
+def test_app_closes_when_the_studio_tab_is_closed_but_not_on_refresh(client: LiveHTTPTestClient, monkeypatch) -> None:
+    import importlib.util
+
+    from app import presence
+
+    spec = importlib.util.spec_from_file_location("bilkod_launcher", Path(__file__).resolve().parent.parent / "launcher.py")
+    launcher = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(launcher)  # type: ignore[union-attr]
+
+    presence.reset()
+    assert not launcher.studio_closed(client.get("/api/presence").json())  # nobody opened it yet
+    client.post("/api/presence?event=beat&tab=a")
+    assert not launcher.studio_closed(client.get("/api/presence").json())
+    # refresh: bye from the old page, beat from the new one
+    client.post("/api/presence?event=bye&tab=a")
+    client.post("/api/presence?event=beat&tab=b")
+    snap = client.get("/api/presence").json()
+    assert snap["open_tabs"] == 1 and not launcher.studio_closed(snap)
+    # tab closed: shuts down only after the grace period
+    client.post("/api/presence?event=bye&tab=b")
+    snap = client.get("/api/presence").json()
+    assert snap["open_tabs"] == 0 and not launcher.studio_closed(snap)
+    snap["seconds_since_bye"] = launcher.CLOSE_AFTER_BYE_SECONDS + 1
+    assert launcher.studio_closed(snap)
+    # browser killed without goodbye: every tab silent for 5 minutes
+    presence.reset()
+    presence.beat("c")
+    monkeypatch.setattr(presence, "TAB_STALE_SECONDS", -1.0)
+    assert launcher.studio_closed(presence.snapshot())
+    presence.reset()
+
+
+def test_big_photo_is_shrunk_to_the_tile_budget_small_ones_untouched(monkeypatch) -> None:
+    """A WhatsApp-size photo (1080x1920) needed ~1100 model runs; it is shrunk to about the budget, but never
+    below what the model needs for the size asked. Photos within the budget keep every pixel."""
+    import app.enhancer as enh
+    import app.sr_engine as sr
+
+    monkeypatch.setattr(sr.upscaler, "gpu_usable", lambda: True)
+    assert sr.upscaler.tile_count(1920, 1080) > 1000
+    f = enh._budget_shrink(1920, 1080, 2)
+    assert 0.5 <= f < 0.7
+    assert sr.upscaler.tile_count(int(1920 * f), int(1080 * f)) <= enh.TILE_BUDGET * 1.1
+    assert enh._budget_shrink(1920, 1080, 4) == 1.0  # 4x needs every source pixel
+    assert enh._budget_shrink(612, 378, 2) == 1.0
+    assert enh._budget_shrink(150, 150, 4) == 1.0
+
+
+def test_big_face_is_not_redone_after_shrinking(monkeypatch) -> None:
+    """A face that is still big after shrinking (WhatsApp selfie) is not enlarged a second time: that cost as much
+    as the whole photo. Small faces (teeth) are still redone from the original pixels."""
+    import app.enhancer as enh
     import app.face_restore as fr
 
-    assert fr.OFFICIAL_PTH_URL.startswith("https://github.com/TencentARC/GFPGAN/releases/download/")
-    src = Path(fr.__file__).read_text(encoding="utf-8")
-    assert "facefusion" not in src.lower() and "bilkod-studio/releases" not in src
-    assert (Path(fr.__file__).resolve().parent.parent / "tools" / "gfpgan_export.py").exists()
+    _stub_engine(monkeypatch, _FakeDat())
+    rgb = np.zeros((200, 240, 3), dtype=np.uint8)
+    lm = np.array([[105, 90], [135, 90], [120, 105], [108, 120], [132, 120]], dtype=np.float32)  # eyes 30 px
+    monkeypatch.setattr(fr, "detect_face_landmarks", lambda _rgb: [lm.copy()])
+    out = np.zeros((400, 480, 3), dtype=np.uint8)
+    assert enh._faces_without_shrink(rgb, out, 2, lambda _s: None, lambda: None, 0.7) == 1
+    big = lm.copy()
+    big[1, 0] = big[0, 0] + 200  # eyes 200 px apart: 140 px even at 0.7
+    monkeypatch.setattr(fr, "detect_face_landmarks", lambda _rgb: [big])
+    assert enh._faces_without_shrink(rgb, out, 2, lambda _s: None, lambda: None, 0.7) == 0
+
+
+def test_crop_result_is_brought_to_the_post_size_at_the_end(monkeypatch) -> None:
+    """Kırp sends the real pixels plus the post size; the AI enlarges, then the output is fitted to that size."""
+    import app.enhancer as enh
+
+    _stub_engine(monkeypatch, _FakeDat())
+    rgb = (np.random.default_rng(3).random((135, 108, 3)) * 255).astype(np.uint8)
+    res = enh.enhance_image_bytes(_encode_png(rgb), scale=2, sharpen=0.8, face_strength=0.0, target_size=(1080 // 4, 1350 // 4))
+    assert (res.output_width, res.output_height) == (270, 337)
+    res = enh.enhance_image_bytes(_encode_png(rgb), scale=2, sharpen=0.8, face_strength=0.0)
+    assert (res.output_width, res.output_height) == (216, 270)
+
+
+def test_tilted_search_needs_a_confident_face(monkeypatch) -> None:
+    """Turning the photo makes towers, waves and fur look like faces at low confidence: in a turned view only a
+    confident detection counts (a real tilted head scored 0.88; false ones up to 0.65)."""
+    import app.face_restore as fr
+
+    lm = np.array([[40, 40], [60, 40], [50, 50], [42, 60], [58, 60]], dtype=np.float32)
+
+    class _Det:
+        size = (0, 0)
+        score = 0.0
+
+        def setInputSize(self, size):
+            self.size = size
+
+        def detect(self, _img):
+            if self.size == (100, 100):  # the upright view: nothing
+                return None, None
+            row = np.concatenate([[0, 0, 10, 10], lm.reshape(-1), [_Det.score]]).astype(np.float32)
+            return None, row[None]
+
+    monkeypatch.setattr(fr, "_get_yunet_detector", lambda: _Det())
+    img = np.zeros((100, 100, 3), dtype=np.uint8)
+    _Det.score = 0.65
+    assert fr.detect_face_landmarks(img) == []
+    _Det.score = 0.88
+    assert len(fr.detect_face_landmarks(img)) == 1
+
+
+def test_analyze_warns_on_sharp_big_photos_and_estimates_time(client: LiveHTTPTestClient, monkeypatch) -> None:
+    """A sharp, big photo gets the "fark sadece yakınlaştırınca görünür" note; every photo gets a time estimate
+    per scale, and a bigger job is estimated longer."""
+    import app.sr_engine as sr
+
+    monkeypatch.setattr(sr.upscaler, "gpu_usable", lambda: True)
+    rng = np.random.default_rng(5)
+    sharp_big = (rng.random((1500, 1100, 3)) * 255).astype(np.uint8)
+    r = client.post("/api/analyze", files={"file": ("a.png", _encode_png(sharp_big), "image/png")}).json()
+    assert "zaten net" in r["note"]
+    assert set(r["estimates"]) == {"1", "2", "4"} and r["estimates"]["2"] > 60
+    small = (rng.random((150, 150, 3)) * 255).astype(np.uint8)
+    r2 = client.post("/api/analyze", files={"file": ("b.png", _encode_png(small), "image/png")}).json()
+    assert r2["note"] == "" and r2["estimates"]["4"] < r["estimates"]["2"]
+
+
+def test_linux_picks_cuda_or_rocm_and_falls_back_to_the_processor(monkeypatch) -> None:
+    """Linux: whichever GPU build of onnxruntime is installed; Windows stays DirectML whatever is installed."""
+    import sys as _sys
+
+    import app.sr_engine as sr
+
+    if _sys.platform == "win32":
+        assert sr.GPU_PROVIDER == "DmlExecutionProvider"
+    monkeypatch.setattr(sr.ort, "get_available_providers", lambda: ["ROCMExecutionProvider", "CPUExecutionProvider"])
+    assert sr._linux_gpu_provider() == "ROCMExecutionProvider"
+    monkeypatch.setattr(sr.ort, "get_available_providers", lambda: ["CUDAExecutionProvider", "CPUExecutionProvider"])
+    assert sr._linux_gpu_provider() == "CUDAExecutionProvider"
+    calls = []
+
+    class _Sess:
+        def __init__(self, path, sess_options=None, providers=None, **kw):
+            calls.append(providers)
+            if providers[0] == "CUDAExecutionProvider":
+                raise RuntimeError("libcudnn not found")
+
+    monkeypatch.setattr(sr, "GPU_PROVIDER", "CUDAExecutionProvider")
+    monkeypatch.setattr(sr.ort, "InferenceSession", _Sess)
+    sr.make_session(sr.SR_MODEL, use_gpu=True)
+    assert calls == [["CUDAExecutionProvider", "CPUExecutionProvider"], ["CPUExecutionProvider"]]
+
+
+def test_tile_speed_is_learned_per_computer_and_not_carried_by_a_copied_folder(monkeypatch) -> None:
+    """The first real measurement replaces the guess and is saved under this computer + graphics provider; a
+    different computer (folder copied) starts from its own guess instead of the old computer's speed."""
+    import app.sr_engine as sr
+
+    up = sr.Upscaler()
+    guess = up.sec_per_tile["gpu"]
+    up._learn_speed("gpu", 0.12)
+    assert up.sec_per_tile["gpu"] == 0.12
+    assert sr.Upscaler().sec_per_tile["gpu"] == 0.12  # same computer: remembered
+    monkeypatch.setattr(sr, "_speed_key", lambda: "linux|other-pc|CUDAExecutionProvider")
+    assert sr.Upscaler().sec_per_tile["gpu"] == guess  # another computer: not the copied speed

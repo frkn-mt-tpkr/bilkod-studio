@@ -10,20 +10,11 @@ Fotoğrafların bilgisayarından hiç çıkmaz: yapay zekâ modelleri senin işl
 | Modül | Ne işe yarar |
 |---|---|
 | **1. Akıllı Kırpma** | 1:1, 4:5, 3:4, 4:3, 9:16 ve özel boyutlar. Yüzü ve konuyu otomatik ortalar, tekli veya toplu (`.zip`) dışa aktarır. |
-| **2. Kalite Artırma (AI)** | Real-ESRGAN ile 1x / 2x / 4x netleştirme ve büyütme. GFPGAN ile bulanık yüz onarımı, gürültü temizleme, doğallık ayarı ve **Otomatik Ayar (AI analiz)**. |
+| **2. Kalite Artırma (AI)** | DAT-2 ile 1x / 2x / 4x netleştirme, RestoreFormer++ ile yüz belirginleştirme. Ekran kartı varsa onu, yoksa işlemciyi kullanır. |
 | **3. Post Editörü** | Parlaklık, kontrast, doygunluk, sıcaklık, vinyet. Sürüklenebilir metin katmanları ve kendi `.ttf` / `.otf` fontların. |
 | **4. Story Stüdyosu** | 1080×1920 hazır Story ve soru şablonları, Instagram güvenli alan rehberi. |
 
-Diğer özellikler: `.HEIC` / `.HEIF` desteği, çoklu fotoğraf kuyruğu ve tek tıkla başlatma (`baslat.bat`).
-
-### Otomatik Ayar (mini yapay zekâ)
-Kalite Artırma modülündeki **Otomatik Ayar (AI analiz)** butonu fotoğrafı inceler ve ayarları kendisi seçer. İnceledikleri şunlar:
-- Yüz var mı, varsa ne kadar büyük
-- Fotoğraf ne kadar bulanık
-- Ne kadar gürültülü, JPEG sıkıştırma izi var mı
-- Parlaklık ve renk canlılığı
-
-Ayarları sonradan değiştirirsen, benzer fotoğraflarda senin tercihini öğrenir. Bu bilgi yalnızca kendi bilgisayarında, `backend/data/` klasöründe tutulur. Netleştirmeden sonra sonuç plastik ya da aşırı keskin görünüyorsa küçük bir uyarı gösterir.
+Diğer özellikler: `.HEIC` / `.HEIF` desteği, çoklu fotoğraf kuyruğu ve tek tıkla başlatma.
 
 ## Kurulum ve çalıştırma (3 adım)
 
@@ -35,34 +26,31 @@ Ayarları sonradan değiştirirsen, benzer fotoğraflarda senin tercihini öğre
 - GitHub sayfasında **Code → Download ZIP**'e bas ve ZIP'i bir klasöre çıkar, ya da
 - `git clone https://github.com/frkn-mt-tpkr/bilkod-studio.git`
 
-**3. `baslat.bat`'a çift tıkla.** Tarayıcıda stüdyo açılır: `http://localhost:5173`
+**3. Başlat.** Tarayıcıda stüdyo açılır: `http://localhost:5173`
+- **Windows:** `Bilkod Studio (Windows).bat` dosyasına çift tıkla.
+- **macOS:** Terminal'de proje klasörüne gir ve bir kez `chmod +x "Bilkod Studio (Mac).command"` yaz. Sonra `Bilkod Studio (Mac).command` dosyasına çift tıkla. İlk açılışta "tanımlanamayan geliştirici" uyarısı çıkarsa dosyaya sağ tıklayıp **Aç**'ı seç.
+- **Linux:** Terminal'de proje klasörüne gir, bir kez `chmod +x "Bilkod Studio (Linux).sh"` yaz, sonra `./"Bilkod Studio (Linux).sh"` ile başlat. Ubuntu/Debian'da Python sanal ortamı için gerekirse önce `sudo apt install python3-venv` kur.
 
-Başka hiçbir dosyayı elle indirmen ya da bir yere koyman gerekmez. İlk açılışta `baslat.bat` gerekenleri kendisi kurar. Bu birkaç dakika sürebilir ve yalnızca bir kez olur:
+Başka hiçbir dosyayı elle indirmen ya da bir yere koyman gerekmez. İlk açılışta başlatıcı gerekenleri kendisi kurar. Bu birkaç dakika sürebilir ve yalnızca bir kez olur:
 - Python paketleri ve arayüz paketleri kurulur, arayüz derlenir.
-- Real-ESRGAN ve yüz bulucu modelleri zaten depoda gelir.
-- GFPGAN yüz onarım modeli depoda yoktur. **Yüz içeren ilk fotoğrafta uygulama onu TencentARC'ın resmi GitHub sayfasından kendisi indirir** ve bilgisayarında bir kez hazırlar (geçici olarak PyTorch kurulur, iş bitince silinir). Bu ilk seferde 5-10 dakika sürebilir, ekranda ne yapıldığı yazar.
+- Netleştirme (DAT-2, 49 MB) ve yüz bulucu modelleri zaten depoda gelir.
+- Yüz modeli depoda yoktur. **Yüz içeren ilk fotoğrafta uygulama onu RestoreFormer++'ın resmi GitHub sayfasından indirir** ve bilgisayarında bir kez hazırlar (geçici olarak PyTorch kurulur, iş bitince silinir). Bu ilk seferde 5-10 dakika sürebilir.
 
-Sonraki açılışlar birkaç saniye sürer. Kapatmak için siyah pencereyi kapatman ya da `kapat.bat`'ı çalıştırman yeterli.
+Sonraki açılışlar birkaç saniye sürer. **Kapatmak için tarayıcıdaki stüdyo sekmesini kapatman yeterli**, uygulama yaklaşık 20 saniye içinde kendiliğinden kapanır. Sayfayı yenilemek uygulamayı kapatmaz.
 
-> İpucu: En az 8 GB RAM önerilir. Ekran kartı gerekmez, her şey işlemcide çalışır.
+> En az 8 GB RAM önerilir. Windows'ta DirectX 12 destekli ekran kartı, Apple çipli Mac'lerde (M1 ve sonrası) Core ML, Linux'ta NVIDIA kartlarda CUDA kullanılır (başlatıcı NVIDIA kartı görünce GPU paketini ilk seferde kendisi kurar; CUDA kütüphaneleri eksikse işlemciyle devam eder), yoksa işlemci. İşlemcide büyük fotoğraflar onlarca dakika sürebilir. Bellek yetmezse işlem atlanmaz, bekleyip devam eder.
 
 ## Kalite Artırma nasıl kullanılır?
 
-1. **Kalite Artırma** modülünü aç ve fotoğrafları sürükle. Birden fazla fotoğraf ekleyebilirsin.
-2. **Otomatik Ayar (AI analiz)** butonuna bas ya da bir karakter seç: *Doğal Dokunuş*, *Portre & Yüz Koruma* veya *Netlik & Detay*.
-3. Gerekirse sürgülerle ince ayar yap:
-   - **Doğallık Koruma:** Yüksek değer, fotoğrafın kendi dokusunu korur ve yapay görüntüyü azaltır.
-   - **Bulanıklık Azaltma / Netlik:** Kenarların ne kadar keskinleşeceğini belirler.
-   - **Gürültü Temizleme:** Düz alanlardaki kumlanmayı yumuşatır.
-4. Ölçeği seç (1x / 2x / 4x) ve **Netleştir**'e bas.
-5. Önce/Sonra çizgisiyle karşılaştır, sonra indir ya da Post / Story modülüne aktar.
+1. **Kalite Artırma** modülünü aç ve fotoğrafları sürükle.
+2. Fotoğraf yüklenince **otomatik ayar** onu ölçer (bulanıklık, gürültü, boyut, yüz) ve ölçeği (1x / 2x / 4x) ile aşağıdaki iki ayarı kendisi seçer. İstersen elle değiştirebilir, **Otomatik ayarla** ile geri dönebilirsin:
+   - **Netlik gücü:** 0 düz büyütme, 80 yapay zekâ netliği, 100 ekstra keskin.
+   - **Yüz belirginleştirme:** 0 kapalı, yükseldikçe daha belirgin.
+   - **Ekstra AI** (isteğe bağlı): saç, kaş ve kirpik gibi detayları daha da güçlendirir. Biraz daha uzun sürer.
+3. **Netleştir**'e bas, önce/sonra çizgisiyle karşılaştır, indir.
 
-> Real-ESRGAN işlemcide çalışır. 1 MP civarı bir fotoğraf yaklaşık 1 dakika sürer. Bellek yetersizse işlem durmaz, "Bellek bekleniyor" yazıp bekler. İstediğin an **İptal** edebilirsin.
-
-## Geliştirme Süreci (Vibe Coding)
-
-Bu proje baştan sona **vibe coding** yaklaşımıyla geliştirilmiştir. Ürün fikri, deneyim kararları ve gerçek kullanım testleri adım adım yönlendirilmiş; mimari ve kodlama süreci yapay zekâ ajanlarıyla (**Claude** & **Gemini**) iş birliği içinde hayata geçirilmiştir.
+Her fotoğrafın ayarı kendine aittir. "Tüm fotoğraflara uygula" açıksa değişiklik hepsine gider.
 
 ## Lisans
 
-Kod [MIT](LICENSE) lisanslıdır. Modellerin lisansları [`licenses/`](licenses/) klasöründedir. GFPGAN yalnızca araştırma ve değerlendirme amaçlı kullanılabilir.
+Kod [MIT](LICENSE) lisanslıdır. Modellerin lisansları [`licenses/`](licenses/) klasöründe ve [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) dosyasındadır.
